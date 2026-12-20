@@ -11,19 +11,155 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
+#include "llama-tp.h"
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+// Lightweight persistent worker pool for PLE prefill (0% CPU when idle during decode).
+// Avoids OpenMP linkage/runtime changes on libllama and works identically on MinGW and ROCm Clang.
+static int nc_ple_default_threads() {
+    static const int n = []() {
+        if (const char * env = getenv("LLAMA_PLE_THREADS")) {
+            const int v = atoi(env);
+            if (v >= 1 && v <= 64) {
+                return v;
+            }
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) {
+            return 4;
+        }
+        return (int) std::min<unsigned>(12u, std::max<unsigned>(1u, hw / 2u));
+    }();
+    return n;
+}
+
+class nc_ple_thread_pool {
+public:
+    explicit nc_ple_thread_pool(int n_threads) : max_threads(std::max(1, n_threads)) {
+        const int n_workers = max_threads - 1;
+        workers.reserve((size_t) n_workers);
+        for (int i = 0; i < n_workers; ++i) {
+            workers.emplace_back([this, i]() { worker_loop(i + 1); });
+        }
+    }
+
+    ~nc_ple_thread_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++gen;
+        }
+        cv.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    void run(int n_tasks, const std::function<void(int, int)> & fn) {
+        const int nth = std::min(std::max(1, n_tasks), max_threads);
+        if (nth <= 1) {
+            fn(0, 1);
+            return;
+        }
+        // If another thread is already running a batch on the pool, run inline to avoid blocking/deadlock.
+        bool expected = false;
+        if (!busy.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+            fn(0, 1);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_fn = &fn;
+            cur_nth = nth;
+            remaining = nth - 1;
+            ++gen;
+        }
+        cv.notify_all();
+        std::exception_ptr ex0;
+        try {
+            fn(0, nth);
+        } catch (...) {
+            ex0 = std::current_exception();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [this]() { return remaining == 0; });
+            cur_fn = nullptr;
+            cur_nth = 1;
+        }
+        busy.store(false, std::memory_order_release);
+        if (ex0) {
+            std::rethrow_exception(ex0);
+        }
+    }
+
+    int thread_count() const { return max_threads; }
+
+private:
+    void worker_loop(int tid) {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            const std::function<void(int, int)> * fn = nullptr;
+            int nth = 1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this, seen_gen]() { return stop || gen != seen_gen; });
+                if (stop) {
+                    return;
+                }
+                seen_gen = gen;
+                fn = cur_fn;
+                nth = cur_nth;
+            }
+            if (fn && tid < nth) {
+                try {
+                    (*fn)(tid, nth);
+                } catch (...) {
+                    // swallow worker exception to prevent terminate; caller validates sizes/results
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                if (--remaining == 0) {
+                    done_cv.notify_one();
+                }
+            }
+        }
+    }
+
+    int max_threads = 1;
+    std::atomic<bool> busy { false };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable done_cv;
+    uint64_t gen = 0;
+    bool stop = false;
+    const std::function<void(int, int)> * cur_fn = nullptr;
+    int cur_nth = 1;
+    int remaining = 0;
+    std::vector<std::thread> workers;
+};
+
+static nc_ple_thread_pool & nc_ple_pool() {
+    static nc_ple_thread_pool pool(nc_ple_default_threads());
+    return pool;
+}
 
 // Note: src/CMakeLists.txt builds models/*.cpp with UNITY_BUILD ON.
 // Prefix all file-local helpers with `nc_ple_` to avoid unity-build symbol collisions.
@@ -447,7 +583,7 @@ void nemochonk_ple_table::gather_row(int64_t row_id, float * dst) const {
 void nemochonk_ple_table::gather_token(const int64_t * row_ids, int32_t n_heads, float * dst_d_mem) const {
     GGML_ASSERT(n_heads == ngram_heads);
     const uint8_t * table_base = (const uint8_t *) mapping->addr() + data_offs;
-    constexpr int32_t kPrefetch = 4;
+    constexpr int32_t kPrefetch = 8;
     for (int32_t h = 0; h < n_heads; ++h) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__GNUC__)
         if (h + kPrefetch < n_heads) {
@@ -459,6 +595,65 @@ void nemochonk_ple_table::gather_token(const int64_t * row_ids, int32_t n_heads,
 #endif
         gather_row(row_ids[h], dst_d_mem + (size_t) h * (size_t) d_head);
     }
+}
+
+void nemochonk_ple_table::gather_batch(const int64_t * row_ids_flat, int64_t n_toks, int32_t n_heads, float * dst_flat) const {
+    GGML_ASSERT(n_heads == ngram_heads);
+    const uint8_t * table_base = (const uint8_t *) mapping->addr() + data_offs;
+    const int64_t total_rows = n_toks * (int64_t) n_heads;
+    const size_t dh = (size_t) d_head;
+    const size_t rb = row_bytes;
+    constexpr int64_t kPrefetch = 8;
+    constexpr size_t kCacheSlots = 256;
+
+    auto run_range = [&](int64_t r_begin, int64_t r_end) {
+        struct cache_slot {
+            int64_t row_id;
+            const float * ptr;
+        };
+        cache_slot cache[kCacheSlots];
+        for (size_t s = 0; s < kCacheSlots; ++s) {
+            cache[s].row_id = -1;
+            cache[s].ptr = nullptr;
+        }
+        const bool use_cache = (r_end - r_begin) >= 16;
+
+        for (int64_t i = r_begin; i < r_end; ++i) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__GNUC__)
+            if (i + kPrefetch < r_end) {
+                const int64_t pf_row = row_ids_flat[i + kPrefetch];
+                if (pf_row >= 0 && (uint64_t) pf_row < num_rows) {
+                    __builtin_prefetch(table_base + (size_t) pf_row * rb, 0, 1);
+                }
+            }
+#endif
+            const int64_t row_id = row_ids_flat[i];
+            float * dst = dst_flat + (size_t) i * dh;
+            if (use_cache) {
+                const size_t slot = ((uint64_t) row_id * 2654435761u) & (kCacheSlots - 1);
+                if (cache[slot].row_id == row_id && cache[slot].ptr != nullptr) {
+                    memcpy(dst, cache[slot].ptr, dh * sizeof(float));
+                    continue;
+                }
+                gather_row(row_id, dst);
+                cache[slot] = { row_id, dst };
+            } else {
+                gather_row(row_id, dst);
+            }
+        }
+    };
+
+    if (n_toks >= 32 && nc_ple_default_threads() > 1) {
+        nc_ple_pool().run((int) std::min<int64_t>(n_toks / 8, nc_ple_default_threads()), [&](int tid, int nth) {
+            const int64_t r0 = (total_rows * tid) / nth;
+            const int64_t r1 = (total_rows * (tid + 1)) / nth;
+            if (r0 < r1) {
+                run_range(r0, r1);
+            }
+        });
+        return;
+    }
+    run_range(0, total_rows);
 }
 
 //
@@ -580,10 +775,9 @@ void nemochonk_ple_aligner::align_segment_prefill(
     std::string seg;
     std::vector<size_t> t_ends;
     std::vector<llama_token> q_full_ids;
-    std::vector<llama_token> sub_ids;
+    std::vector<size_t> q_full_ends;
     std::vector<size_t> chunk_starts;
-    std::unordered_set<size_t> chunk_end_set;
-    std::unordered_map<size_t, size_t> q_end_to_idx;
+    std::vector<int64_t> fallbacks;
 
     auto flush_run = [&](int64_t out_start, int64_t count, const std::string & run_bytes, const std::vector<size_t> & run_ends) {
         if (count <= 0) {
@@ -598,7 +792,6 @@ void nemochonk_ple_aligner::align_segment_prefill(
 
         // Split run into Qwen pre-tokenizer chunks (fast path anchors & rolling-tail boundaries)
         chunk_starts.clear();
-        chunk_end_set.clear();
         bool split_ok = true;
         try {
             const auto chunks = unicode_regex_split(run_bytes, nc_ple_qwen35_regex, /* byte_encode = */ false);
@@ -608,49 +801,80 @@ void nemochonk_ple_aligner::align_segment_prefill(
                 chunk_starts.push_back(cb);
                 cb += ch.size();
             }
-            for (size_t ci = 1; ci < chunk_starts.size(); ++ci) {
-                chunk_end_set.insert(chunk_starts[ci]);
-            }
-            chunk_end_set.insert(run_bytes.size());
         } catch (const std::exception &) {
             split_ok = false;
         }
 
-        q_end_to_idx.clear();
+        q_full_ids.clear();
+        q_full_ends.clear();
         if (split_ok) {
-            qwen_tokenize(run_bytes, q_full_ids);
+            // Parallel chunk-aligned BPE when no '<' special-token starter exists (100% bit-exact since merges never cross regex chunks)
+            const bool can_parallel_bpe = (chunk_starts.size() >= 64 && nc_ple_default_threads() > 1 && run_bytes.find('<') == std::string::npos);
+            if (can_parallel_bpe) {
+                const size_t nc = chunk_starts.size();
+                const int n_thr = std::min<int>(nc_ple_default_threads(), (int) (nc / 16));
+                std::vector<std::vector<llama_token>> part_ids((size_t) std::max(1, n_thr));
+                nc_ple_pool().run(n_thr, [&](int tid, int nth) {
+                    const size_t c0 = (nc * (size_t) tid) / (size_t) nth;
+                    const size_t c1 = (nc * (size_t) (tid + 1)) / (size_t) nth;
+                    if (c0 < c1) {
+                        const size_t b0 = chunk_starts[c0];
+                        const size_t b1 = (c1 < nc) ? chunk_starts[c1] : run_bytes.size();
+                        part_ids[(size_t) tid] = qwen_vocab->tokenize(run_bytes.substr(b0, b1 - b0), false, false);
+                    }
+                });
+                size_t total_q = 0;
+                for (const auto & v : part_ids) total_q += v.size();
+                q_full_ids.reserve(total_q);
+                for (const auto & v : part_ids) {
+                    q_full_ids.insert(q_full_ids.end(), v.begin(), v.end());
+                }
+            } else {
+                qwen_tokenize(run_bytes, q_full_ids);
+            }
             size_t qpos = 0;
-            q_end_to_idx.reserve(q_full_ids.size());
+            q_full_ends.reserve(q_full_ids.size());
             for (size_t qi = 0; qi < q_full_ids.size(); ++qi) {
                 const int32_t qid = (int32_t) q_full_ids[qi];
                 if (qid >= 0 && (size_t) qid < qwen_id_byte_len.size()) {
                     qpos += qwen_id_byte_len[(size_t) qid];
                 }
-                q_end_to_idx[qpos] = qi;
+                q_full_ends.push_back(qpos);
             }
             if (qpos != run_bytes.size()) {
                 // Rare special-token parse edge case or invalid UTF-8: fall back cleanly per position
-                q_end_to_idx.clear();
+                q_full_ends.clear();
             }
         }
+
+        // Zero-allocation O(1) monotonic two-pointer scan over sorted chunk_starts[1..] and q_full_ends
+        fallbacks.clear();
+        const size_t nc = chunk_starts.size();
+        const size_t nq = q_full_ends.size();
+        size_t ci = 1; // chunk_starts[ci] is the end of chunk (ci - 1); final end is run_bytes.size()
+        size_t qi = 0;
 
         for (int64_t k = 0; k < count; ++k) {
             const size_t bi = run_ends[(size_t) k];
             bool fast_ok = false;
             size_t q_idx = 0;
 
-            if (split_ok && !q_end_to_idx.empty()) {
-                auto it = q_end_to_idx.find(bi);
-                if (it != q_end_to_idx.end() && chunk_end_set.count(bi)) {
-                    if (bi == run_bytes.size()) {
-                        fast_ok = true;
-                        q_idx = it->second;
-                    } else if (bi > 0) {
-                        const uint8_t prev_b = (uint8_t) run_bytes[bi - 1];
-                        const uint8_t next_b = (uint8_t) run_bytes[bi];
-                        if (!nc_ple_is_unsafe_prev_byte(prev_b) && nc_ple_is_safe_next_byte(next_b)) {
+            if (split_ok && nq > 0) {
+                while (ci < nc && chunk_starts[ci] < bi) ++ci;
+                const bool at_chunk_end = (bi == run_bytes.size()) || (ci < nc && chunk_starts[ci] == bi);
+                if (at_chunk_end) {
+                    while (qi < nq && q_full_ends[qi] < bi) ++qi;
+                    if (qi < nq && q_full_ends[qi] == bi) {
+                        if (bi == run_bytes.size()) {
                             fast_ok = true;
-                            q_idx = it->second;
+                            q_idx = qi;
+                        } else if (bi > 0) {
+                            const uint8_t prev_b = (uint8_t) run_bytes[bi - 1];
+                            const uint8_t next_b = (uint8_t) run_bytes[bi];
+                            if (!nc_ple_is_unsafe_prev_byte(prev_b) && nc_ple_is_safe_next_byte(next_b)) {
+                                fast_ok = true;
+                                q_idx = qi;
+                            }
                         }
                     }
                 }
@@ -662,29 +886,63 @@ void nemochonk_ple_aligner::align_segment_prefill(
                 const int64_t q2 = q_idx >= 2 ? (int64_t) q_full_ids[q_idx - 2] : eos;
                 out_trigrams[out_start + k] = { q2, q1, q0 };
             } else {
-                const size_t eff_bi = trim_incomplete_utf8(run_bytes.data(), bi);
-                if (eff_bi == 0) {
-                    out_trigrams[out_start + k] = eos_tri;
-                    continue;
-                }
-                if (!split_ok || chunk_starts.empty()) {
-                    qwen_tokenize(run_bytes.substr(0, eff_bi), sub_ids);
-                } else {
-                    auto it_lb = std::lower_bound(chunk_starts.begin(), chunk_starts.end(), eff_bi);
-                    const int64_t k_chunk = std::max<int64_t>(0, (int64_t) (it_lb - chunk_starts.begin()) - 1);
-                    int64_t anchor = std::max<int64_t>(0, k_chunk - 6);
+                fallbacks.push_back(k);
+            }
+        }
+
+        const int64_t n_fb = (int64_t) fallbacks.size();
+        auto resolve_fb = [&](int64_t fi, std::vector<llama_token> & sub_ids) {
+            const int64_t k = fallbacks[(size_t) fi];
+            const size_t bi = run_ends[(size_t) k];
+            const size_t eff_bi = trim_incomplete_utf8(run_bytes.data(), bi);
+            if (eff_bi == 0) {
+                out_trigrams[out_start + k] = eos_tri;
+                return;
+            }
+            if (!split_ok || chunk_starts.empty()) {
+                qwen_tokenize(run_bytes.substr(0, eff_bi), sub_ids);
+            } else {
+                auto it_lb = std::lower_bound(chunk_starts.begin(), chunk_starts.end(), eff_bi);
+                const int64_t k_chunk = std::max<int64_t>(0, (int64_t) (it_lb - chunk_starts.begin()) - 1);
+                int64_t anchor = std::max<int64_t>(0, k_chunk - 6);
+                qwen_tokenize(run_bytes.substr(chunk_starts[(size_t) anchor], eff_bi - chunk_starts[(size_t) anchor]), sub_ids);
+                while (sub_ids.size() < 3 && anchor > 0) {
+                    anchor = std::max<int64_t>(0, anchor - 6);
                     qwen_tokenize(run_bytes.substr(chunk_starts[(size_t) anchor], eff_bi - chunk_starts[(size_t) anchor]), sub_ids);
-                    while (sub_ids.size() < 3 && anchor > 0) {
-                        anchor = std::max<int64_t>(0, anchor - 6);
-                        qwen_tokenize(run_bytes.substr(chunk_starts[(size_t) anchor], eff_bi - chunk_starts[(size_t) anchor]), sub_ids);
+                }
+            }
+            const size_t ns = sub_ids.size();
+            const int64_t q0 = ns >= 1 ? (int64_t) sub_ids[ns - 1] : eos;
+            const int64_t q1 = ns >= 2 ? (int64_t) sub_ids[ns - 2] : eos;
+            const int64_t q2 = ns >= 3 ? (int64_t) sub_ids[ns - 3] : eos;
+            out_trigrams[out_start + k] = { q2, q1, q0 };
+        };
+
+        if (n_fb >= 8 && nc_ple_default_threads() > 1) {
+            std::atomic<int64_t> next_fi { 0 };
+            nc_ple_pool().run((int) std::min<int64_t>(n_fb / 2, nc_ple_default_threads()), [&](int, int) {
+                std::vector<llama_token> local_sub;
+                for (;;) {
+                    const int64_t fi0 = next_fi.fetch_add(4, std::memory_order_relaxed);
+                    if (fi0 >= n_fb) {
+                        break;
+                    }
+                    const int64_t fi1 = std::min<int64_t>(fi0 + 4, n_fb);
+                    for (int64_t fi = fi0; fi < fi1; ++fi) {
+                        resolve_fb(fi, local_sub);
                     }
                 }
-                const size_t ns = sub_ids.size();
-                const int64_t q0 = ns >= 1 ? (int64_t) sub_ids[ns - 1] : eos;
-                const int64_t q1 = ns >= 2 ? (int64_t) sub_ids[ns - 2] : eos;
-                const int64_t q2 = ns >= 3 ? (int64_t) sub_ids[ns - 3] : eos;
-                out_trigrams[out_start + k] = { q2, q1, q0 };
+            });
+        } else {
+            std::vector<llama_token> local_sub;
+            for (int64_t fi = 0; fi < n_fb; ++fi) {
+                resolve_fb(fi, local_sub);
             }
+        }
+
+        if (getenv("LLAMA_PLE_PROFILE") && atoi(getenv("LLAMA_PLE_PROFILE")) != 0 && count >= 32) {
+            fprintf(stderr, "[ple-align] count=%lld bytes=%zu fallbacks=%lld (%.1f%%)\n",
+                    (long long) count, run_bytes.size(), (long long) n_fb, 100.0 * n_fb / (double) count);
         }
     };
 
@@ -1116,11 +1374,12 @@ bool llama_model_nemochonk::ple_state::load_from_gguf(
         return false;
     }
 
-    aligner = std::move(new_aligner);
-    table   = std::move(new_table);
-    sites   = std::move(new_sites);
-    ctxs    = std::move(new_ctxs);
-    bufs    = std::move(new_bufs);
+    aligner     = std::move(new_aligner);
+    table       = std::move(new_table);
+    batch_cache = std::make_shared<nemochonk_ple_batch_cache>();
+    sites       = std::move(new_sites);
+    ctxs        = std::move(new_ctxs);
+    bufs        = std::move(new_bufs);
 
     LLAMA_LOG_INFO("%s: attached %zu PLE reader site(s) (Avalon layers:", __func__, sites.size());
     for (const auto & st : sites) {
@@ -1155,8 +1414,9 @@ bool llama_model_nemochonk::ple_state::clone_weights_from(
     }
     adapter_path  = src.adapter_path;
     adapter_scale = src.adapter_scale;
-    aligner       = src.aligner; // shared read-only config + Qwen4 vocab
-    table         = src.table;   // shared read-only host RAM/mmap table (0 extra host RAM!)
+    aligner       = src.aligner;     // shared read-only config + Qwen4 vocab
+    table         = src.table;       // shared read-only host RAM/mmap table (0 extra host RAM!)
+    batch_cache   = src.batch_cache; // shared TP ubatch alignment+gather cache
 
     const auto & cfg = aligner->cfg;
     const int64_t D = cfg.d_model;
@@ -1271,11 +1531,13 @@ ggml_tensor * nemochonk_ple_build_reader_graph(
         ggml_build_forward_expand(gf, nh);
     }
 
-    // 3. Fused single [M, (1 + R) * D] BF16 GEMV/GEMM for v and k[0..R-1]
+    // 3. Single fused [M, (1+R)*D] BF16 projection + zero-copy strided views for ALL n_tokens.
+    //    Avoids the 5-way GEMM split launch penalty while eliminating 120 MiB ggml_cont copies
+    //    (rms_norm and binbcast mul both handle arbitrary nb1/nb2 strides on src0).
     ggml_tensor * vk  = ggml_mul_mat(ctx0, site.w_vk, mem);
     ggml_tensor * vk3 = ggml_reshape_3d(ctx0, vk, D, 1 + R, n_tokens);
-    ggml_tensor * v   = ggml_cont(ctx0, ggml_view_2d(ctx0, vk3, D, n_tokens, vk3->nb[2], 0));
-    ggml_tensor * k   = ggml_cont(ctx0, ggml_view_3d(ctx0, vk3, D, R, n_tokens, vk3->nb[1], vk3->nb[2], vk3->nb[1]));
+    ggml_tensor * v   = ggml_view_2d(ctx0, vk3, D, n_tokens, vk3->nb[2], 0);
+    ggml_tensor * k   = ggml_view_3d(ctx0, vk3, D, R, n_tokens, vk3->nb[1], vk3->nb[2], vk3->nb[1]);
     ggml_tensor * nk  = ggml_mul(ctx0, ggml_rms_norm(ctx0, k, eps), site.norm_k);
 
     ggml_tensor * dots     = ggml_sum_rows(ctx0, ggml_mul(ctx0, nk, ggml_reshape_3d(ctx0, nh, D, 1, n_tokens)));
@@ -1399,100 +1661,268 @@ public:
             }
         };
 
-        std::lock_guard<std::mutex> lock(ple.seq_cache_mu);
+        static const bool ple_prof     = getenv("LLAMA_PLE_PROFILE") && atoi(getenv("LLAMA_PLE_PROFILE")) != 0;
+        static const bool ple_tp_share = !getenv("LLAMA_PLE_TP_SHARE") || atoi(getenv("LLAMA_PLE_TP_SHARE")) != 0;
+        const int64_t t_start_us = (ple_prof && n_seq_tokens >= 32) ? ggml_time_us() : 0;
+        int64_t t_tp_wait_us = 0, t_prefix_us = 0, t_align_us = 0, t_gather_us = 0, t_htod_us = 0;
+        bool tp_cache_hit = false;
+
         const uintptr_t kv_tag = (uintptr_t) mctx_attn; // fallback if null
         const void * kv_key_ptr = mctx_attn ? (const void *) mctx_attn->get_kv_ptr() : (const void *) kv_tag;
         const uint64_t kv_epoch = mctx_attn ? mctx_attn->get_ext_epoch() : 0;
+        const llama_pos pos0_first = ubatch->pos ? ubatch->pos[0] : 0;
 
-        for (int64_t s = 0; s < n_seqs; ++s) {
-            const int64_t base_idx = s * n_seq_tokens;
-            const llama_seq_id seq_id = (ubatch->seq_id && ubatch->seq_id[base_idx]) ? ubatch->seq_id[base_idx][0] : 0;
-            const llama_pos pos0 = ubatch->pos ? ubatch->pos[base_idx] : 0;
-
-            const uint64_t cache_key = ((uint64_t) (uintptr_t) kv_key_ptr << 8) ^ (uint64_t) (seq_id & 0xFF);
-            if (ple.seq_caches.size() > 128) {
-                ple.seq_caches.clear();
+        const bool use_tp_share = ple_tp_share && ple.batch_cache && mctx_attn && !ubatch->is_mixed() && n_seq_tokens >= 2;
+        uint64_t batch_key = 0;
+        if (use_tp_share) {
+            auto fnv_mix = [](uint64_t & h, uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            batch_key = 14695981039346656037ULL;
+            fnv_mix(batch_key, kv_epoch);
+            fnv_mix(batch_key, (uint64_t) n_seqs);
+            fnv_mix(batch_key, (uint64_t) n_seq_tokens);
+            fnv_mix(batch_key, (uint64_t) (ubatch->pos ? 1 : 0));
+            fnv_mix(batch_key, (uint64_t) (ubatch->token ? 1 : 0));
+            const int64_t n_tot = n_seqs * n_seq_tokens;
+            for (int64_t i = 0; i < n_tot; ++i) {
+                const llama_token tok = tok_at_ubatch(i);
+                const llama_pos   pt  = ubatch->pos ? ubatch->pos[i] : (pos0_first + (i % n_seq_tokens));
+                const llama_seq_id sid = (ubatch->seq_id && ubatch->seq_id[i]) ? ubatch->seq_id[i][0] : 0;
+                fnv_mix(batch_key, (uint64_t) (uint32_t) tok);
+                fnv_mix(batch_key, (uint64_t) (uint32_t) pt);
+                fnv_mix(batch_key, (uint64_t) (uint32_t) sid);
             }
-            auto & seq_cache = ple.seq_caches[cache_key];
-            seq_cache.ensure((size_t) M);
+        }
 
-            float * seq_dst = buf.data() + (size_t) (s * win_len * M);
+        const size_t n_buf_elems = (size_t) (M * win_len * n_seqs);
+        if (!use_tp_share) {
+            buf.resize(n_buf_elems);
+        }
 
-            // 1. Fill the 3-slot conv1d history [pos0 - 3, pos0 - 2, pos0 - 1]
-            for (int64_t hi = 0; hi < hist; ++hi) {
-                const llama_pos p = pos0 - hist + hi;
-                float * dst_vec = seq_dst + (size_t) (hi * M);
-                if (p < 0 || !mctx_attn) {
-                    memset(dst_vec, 0, (size_t) M * sizeof(float));
-                    continue;
+        auto store_trailing_seq_cache = [&](const float * src_data) {
+            std::lock_guard<std::mutex> lock(ple.seq_cache_mu);
+            const int64_t t_keep_start = std::max<int64_t>(0, n_seq_tokens - (int64_t) nemochonk_ple_seq_cache::kMaxEntries);
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const int64_t base_idx = s * n_seq_tokens;
+                const llama_seq_id seq_id = (ubatch->seq_id && ubatch->seq_id[base_idx]) ? ubatch->seq_id[base_idx][0] : 0;
+                const llama_pos pos0 = ubatch->pos ? ubatch->pos[base_idx] : 0;
+                const uint64_t cache_key = ((uint64_t) (uintptr_t) kv_key_ptr << 8) ^ (uint64_t) (seq_id & 0xFF);
+                if (ple.seq_caches.size() > 128) {
+                    ple.seq_caches.clear();
                 }
-                const llama_token kv_tok = mctx_attn->get_token_at_pos(seq_id, p);
-                if (kv_tok == LLAMA_TOKEN_NULL) {
-                    memset(dst_vec, 0, (size_t) M * sizeof(float));
-                    continue;
+                auto & seq_cache = ple.seq_caches[cache_key];
+                seq_cache.ensure((size_t) M);
+                const float * seq_dst = src_data + (size_t) (s * win_len * M);
+                for (int64_t t = t_keep_start; t < n_seq_tokens; ++t) {
+                    const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
+                    const llama_token tok = tok_at_ubatch(base_idx + t);
+                    seq_cache.store(pt, tok, kv_epoch, seq_dst + (size_t) ((hist + t) * M), (size_t) M);
                 }
-                if (const float * cached = seq_cache.lookup(p, kv_tok, kv_epoch)) {
-                    memcpy(dst_vec, cached, (size_t) M * sizeof(float));
-                    continue;
-                }
-                // Cache miss (e.g. after clear / rollback / state_read / seq_cp): recompute exact raw ple_vec from KV history
-                std::array<int64_t, 3> tri = { cfg.ple_eos_token_id, cfg.ple_eos_token_id, cfg.ple_eos_token_id };
-                if (!aligner.is_special_tekken(tekken, kv_tok)) {
-                    std::string win_bytes;
-                    bool hit_b = false;
-                    gather_prefix_bytes(seq_id, p, win_bytes, hit_b);
-                    aligner.align_single_from_window(win_bytes, hit_b, tri);
-                }
-                aligner.hash_trigram(tri, row_ids.data());
-                table.gather_token(row_ids.data(), n_heads, dst_vec);
-                seq_cache.store(p, kv_tok, kv_epoch, dst_vec, (size_t) M);
             }
+        };
 
-            // 2. Fill current n_seq_tokens vectors
-            if (n_seq_tokens >= 2) {
-                seg_toks.resize((size_t) n_seq_tokens);
-                for (int64_t t = 0; t < n_seq_tokens; ++t) {
-                    seg_toks[(size_t) t] = tok_at_ubatch(base_idx + t);
+        bool is_tp_leader = false;
+        std::shared_ptr<std::vector<float>> leader_buf;
+        std::shared_ptr<const std::vector<float>> follower_buf;
+        float * active_buf = buf.data();
+
+        nemochonk_ple_batch_cache * bc = use_tp_share ? ple.batch_cache.get() : nullptr;
+        if (bc) {
+            const int64_t tw0 = t_start_us ? ggml_time_us() : 0;
+            std::unique_lock<std::mutex> blk(bc->mu);
+            while (bc->in_flight && bc->key == batch_key) {
+                bc->cv.wait(blk);
+            }
+            if (bc->valid &&
+                bc->key        == batch_key &&
+                bc->kv_epoch   == kv_epoch &&
+                bc->n_seqs     == n_seqs &&
+                bc->n_seq_toks == n_seq_tokens &&
+                bc->pos0       == pos0_first &&
+                bc->shared_buf &&
+                bc->shared_buf->size() == n_buf_elems) {
+                follower_buf = bc->shared_buf;
+                tp_cache_hit = true;
+            } else if (!bc->in_flight) {
+                bc->in_flight = true;
+                bc->valid     = false;
+                bc->key       = batch_key;
+                is_tp_leader  = true;
+                if (bc->spare_buf && bc->spare_buf.use_count() == 1) {
+                    leader_buf = std::move(bc->spare_buf);
+                } else if (bc->shared_buf && bc->shared_buf.use_count() == 1) {
+                    leader_buf = std::move(bc->shared_buf);
+                } else {
+                    leader_buf = std::make_shared<std::vector<float>>();
                 }
-                std::string prefix_bytes;
-                if (pos0 > 0 && !aligner.is_special_tekken(tekken, seg_toks[0])) {
-                    bool hit_b = false;
-                    gather_prefix_bytes(seq_id, pos0 - 1, prefix_bytes, hit_b);
+            }
+            blk.unlock();
+            if (t_start_us) t_tp_wait_us += ggml_time_us() - tw0;
+        }
+
+        if (is_tp_leader) {
+            leader_buf->resize(n_buf_elems);
+            active_buf = leader_buf->data();
+        } else if (!tp_cache_hit && use_tp_share) {
+            buf.resize(n_buf_elems);
+            active_buf = buf.data();
+        }
+
+        struct tp_flight_guard {
+            nemochonk_ple_batch_cache * bc = nullptr;
+            bool active = false;
+            ~tp_flight_guard() {
+                if (active && bc) {
+                    std::lock_guard<std::mutex> lk(bc->mu);
+                    bc->in_flight = false;
+                    bc->cv.notify_all();
                 }
-                trigrams.resize((size_t) n_seq_tokens);
-                aligner.align_segment_prefill(tekken, seg_toks.data(), n_seq_tokens, prefix_bytes, trigrams.data());
-                for (int64_t t = 0; t < n_seq_tokens; ++t) {
-                    float * dst_vec = seq_dst + (size_t) ((hist + t) * M);
-                    aligner.hash_trigram(trigrams[(size_t) t], row_ids.data());
-                    table.gather_token(row_ids.data(), n_heads, dst_vec);
-                    const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
-                    seq_cache.store(pt, seg_toks[(size_t) t], kv_epoch, dst_vec, (size_t) M);
+            }
+        } flight_guard { bc, is_tp_leader };
+
+        if (tp_cache_hit) {
+            store_trailing_seq_cache(follower_buf->data());
+        } else {
+            std::vector<int64_t> row_ids_batch;
+            std::lock_guard<std::mutex> lock(ple.seq_cache_mu);
+            for (int64_t s = 0; s < n_seqs; ++s) {
+                const int64_t base_idx = s * n_seq_tokens;
+                const llama_seq_id seq_id = (ubatch->seq_id && ubatch->seq_id[base_idx]) ? ubatch->seq_id[base_idx][0] : 0;
+                const llama_pos pos0 = ubatch->pos ? ubatch->pos[base_idx] : 0;
+
+                const uint64_t cache_key = ((uint64_t) (uintptr_t) kv_key_ptr << 8) ^ (uint64_t) (seq_id & 0xFF);
+                if (ple.seq_caches.size() > 128) {
+                    ple.seq_caches.clear();
                 }
-            } else {
-                for (int64_t t = 0; t < n_seq_tokens; ++t) {
-                    const llama_token cur_tok = tok_at_ubatch(base_idx + t);
-                    const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
-                    float * dst_vec = seq_dst + (size_t) ((hist + t) * M);
+                auto & seq_cache = ple.seq_caches[cache_key];
+                seq_cache.ensure((size_t) M);
+
+                float * seq_dst = active_buf + (size_t) (s * win_len * M);
+
+                // 1. Fill the 3-slot conv1d history [pos0 - 3, pos0 - 2, pos0 - 1]
+                const int64_t tp0 = t_start_us ? ggml_time_us() : 0;
+                for (int64_t hi = 0; hi < hist; ++hi) {
+                    const llama_pos p = pos0 - hist + hi;
+                    float * dst_vec = seq_dst + (size_t) (hi * M);
+                    if (p < 0 || !mctx_attn) {
+                        memset(dst_vec, 0, (size_t) M * sizeof(float));
+                        continue;
+                    }
+                    const llama_token kv_tok = mctx_attn->get_token_at_pos(seq_id, p);
+                    if (kv_tok == LLAMA_TOKEN_NULL) {
+                        memset(dst_vec, 0, (size_t) M * sizeof(float));
+                        continue;
+                    }
+                    if (const float * cached = seq_cache.lookup(p, kv_tok, kv_epoch)) {
+                        memcpy(dst_vec, cached, (size_t) M * sizeof(float));
+                        continue;
+                    }
+                    // Cache miss (e.g. after clear / rollback / state_read / seq_cp): recompute exact raw ple_vec from KV history
                     std::array<int64_t, 3> tri = { cfg.ple_eos_token_id, cfg.ple_eos_token_id, cfg.ple_eos_token_id };
-                    if (!aligner.is_special_tekken(tekken, cur_tok)) {
+                    if (!aligner.is_special_tekken(tekken, kv_tok)) {
                         std::string win_bytes;
                         bool hit_b = false;
-                        if (pt > 0) {
-                            gather_prefix_bytes(seq_id, pt - 1, win_bytes, hit_b);
-                        } else {
-                            hit_b = true;
-                        }
-                        win_bytes += aligner.tekken_token_bytes(tekken, cur_tok);
+                        gather_prefix_bytes(seq_id, p, win_bytes, hit_b);
                         aligner.align_single_from_window(win_bytes, hit_b, tri);
                     }
                     aligner.hash_trigram(tri, row_ids.data());
                     table.gather_token(row_ids.data(), n_heads, dst_vec);
-                    seq_cache.store(pt, cur_tok, kv_epoch, dst_vec, (size_t) M);
+                    seq_cache.store(p, kv_tok, kv_epoch, dst_vec, (size_t) M);
                 }
+                if (t_start_us) t_prefix_us += ggml_time_us() - tp0;
+
+                // 2. Fill current n_seq_tokens vectors
+                if (n_seq_tokens >= 2) {
+                    const int64_t tp1 = t_start_us ? ggml_time_us() : 0;
+                    seg_toks.resize((size_t) n_seq_tokens);
+                    for (int64_t t = 0; t < n_seq_tokens; ++t) {
+                        seg_toks[(size_t) t] = tok_at_ubatch(base_idx + t);
+                    }
+                    std::string prefix_bytes;
+                    if (pos0 > 0 && !aligner.is_special_tekken(tekken, seg_toks[0])) {
+                        bool hit_b = false;
+                        gather_prefix_bytes(seq_id, pos0 - 1, prefix_bytes, hit_b);
+                    }
+                    if (t_start_us) t_prefix_us += ggml_time_us() - tp1;
+                    const int64_t ta0 = t_start_us ? ggml_time_us() : 0;
+                    trigrams.resize((size_t) n_seq_tokens);
+                    aligner.align_segment_prefill(tekken, seg_toks.data(), n_seq_tokens, prefix_bytes, trigrams.data());
+                    if (t_start_us) t_align_us += ggml_time_us() - ta0;
+                    const int64_t tg0 = t_start_us ? ggml_time_us() : 0;
+                    row_ids_batch.resize((size_t) (n_seq_tokens * n_heads));
+                    if (n_seq_tokens >= 64 && nc_ple_default_threads() > 1) {
+                        nc_ple_pool().run((int) std::min<int64_t>(n_seq_tokens / 32, nc_ple_default_threads()), [&](int tid, int nth) {
+                            const int64_t t0 = (n_seq_tokens * tid) / nth;
+                            const int64_t t1 = (n_seq_tokens * (tid + 1)) / nth;
+                            for (int64_t t = t0; t < t1; ++t) {
+                                aligner.hash_trigram(trigrams[(size_t) t], row_ids_batch.data() + (size_t) (t * n_heads));
+                            }
+                        });
+                    } else {
+                        for (int64_t t = 0; t < n_seq_tokens; ++t) {
+                            aligner.hash_trigram(trigrams[(size_t) t], row_ids_batch.data() + (size_t) (t * n_heads));
+                        }
+                    }
+                    table.gather_batch(row_ids_batch.data(), n_seq_tokens, n_heads, seq_dst + (size_t) (hist * M));
+                    const int64_t t_keep_start = std::max<int64_t>(0, n_seq_tokens - (int64_t) nemochonk_ple_seq_cache::kMaxEntries);
+                    for (int64_t t = t_keep_start; t < n_seq_tokens; ++t) {
+                        const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
+                        seq_cache.store(pt, seg_toks[(size_t) t], kv_epoch, seq_dst + (size_t) ((hist + t) * M), (size_t) M);
+                    }
+                    if (t_start_us) t_gather_us += ggml_time_us() - tg0;
+                } else {
+                    for (int64_t t = 0; t < n_seq_tokens; ++t) {
+                        const llama_token cur_tok = tok_at_ubatch(base_idx + t);
+                        const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
+                        float * dst_vec = seq_dst + (size_t) ((hist + t) * M);
+                        std::array<int64_t, 3> tri = { cfg.ple_eos_token_id, cfg.ple_eos_token_id, cfg.ple_eos_token_id };
+                        if (!aligner.is_special_tekken(tekken, cur_tok)) {
+                            std::string win_bytes;
+                            bool hit_b = false;
+                            if (pt > 0) {
+                                gather_prefix_bytes(seq_id, pt - 1, win_bytes, hit_b);
+                            } else {
+                                hit_b = true;
+                            }
+                            win_bytes += aligner.tekken_token_bytes(tekken, cur_tok);
+                            aligner.align_single_from_window(win_bytes, hit_b, tri);
+                        }
+                        aligner.hash_trigram(tri, row_ids.data());
+                        table.gather_token(row_ids.data(), n_heads, dst_vec);
+                        seq_cache.store(pt, cur_tok, kv_epoch, dst_vec, (size_t) M);
+                    }
+                }
+            }
+
+            if (is_tp_leader && bc) {
+                std::lock_guard<std::mutex> blk(bc->mu);
+                if (bc->shared_buf && bc->shared_buf.use_count() == 1 && !bc->spare_buf) {
+                    bc->spare_buf = std::move(bc->shared_buf);
+                }
+                bc->shared_buf = leader_buf;
+                bc->kv_epoch   = kv_epoch;
+                bc->n_seqs     = n_seqs;
+                bc->n_seq_toks = n_seq_tokens;
+                bc->pos0       = pos0_first;
+                bc->valid      = true;
+                bc->in_flight  = false;
+                flight_guard.active = false;
+                bc->cv.notify_all();
             }
         }
 
-        ggml_backend_tensor_set(ple_win, buf.data(), 0, buf.size() * sizeof(float));
+        const float * upload_ptr = tp_cache_hit ? follower_buf->data() : active_buf;
+        const int64_t th0 = t_start_us ? ggml_time_us() : 0;
+        ggml_backend_tensor_set(ple_win, upload_ptr, 0, n_buf_elems * sizeof(float));
+        if (t_start_us) {
+            t_htod_us = ggml_time_us() - th0;
+            const int64_t tot_us = ggml_time_us() - t_start_us;
+            fprintf(stderr, "[ple-prof] rank=%d hit=%d n_toks=%lld n_seqs=%lld total=%.2f ms (tp_wait=%.2f prefix=%.2f align=%.2f gather=%.2f htod=%.2f)\n",
+                    llama_tp_get_rank(), tp_cache_hit ? 1 : 0, (long long) (n_seq_tokens * n_seqs), (long long) n_seqs,
+                    tot_us / 1000.0, t_tp_wait_us / 1000.0, t_prefix_us / 1000.0, t_align_us / 1000.0, t_gather_us / 1000.0, t_htod_us / 1000.0);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {

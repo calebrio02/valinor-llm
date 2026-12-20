@@ -5,6 +5,7 @@
 #include "llama-vocab.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -69,6 +70,7 @@ struct nemochonk_ple_table {
     bool load(const std::string & table_path, const nemochonk_ple_config & cfg, float weight_scale_override, std::string & err);
     void gather_row(int64_t row_id, float * dst) const;
     void gather_token(const int64_t * row_ids, int32_t n_heads, float * dst_d_mem) const;
+    void gather_batch(const int64_t * row_ids_flat, int64_t n_toks, int32_t n_heads, float * dst_flat) const;
 };
 
 // Online causal dual-tokenizer (Tekken v15 bytes -> Qwen4 BPE) & bit-exact signed-modulo 16-head hasher.
@@ -144,12 +146,27 @@ struct nemochonk_ple_seq_cache {
     void store(llama_pos pos, llama_token tok, uint64_t epoch, const float * vec, size_t d_mem);
 };
 
+struct nemochonk_ple_batch_cache {
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    in_flight  = false;
+    bool                    valid      = false;
+    uint64_t                key        = 0;
+    uint64_t                kv_epoch   = 0;
+    int64_t                 n_seqs     = 0;
+    int64_t                 n_seq_toks = 0;
+    llama_pos               pos0       = 0;
+    std::shared_ptr<std::vector<float>> shared_buf;
+    std::shared_ptr<std::vector<float>> spare_buf;
+};
+
 struct llama_model_nemochonk::ple_state {
     std::string adapter_path;
     float       adapter_scale = 1.0f;
 
-    std::shared_ptr<nemochonk_ple_aligner> aligner;
-    std::shared_ptr<nemochonk_ple_table>   table;
+    std::shared_ptr<nemochonk_ple_aligner>     aligner;
+    std::shared_ptr<nemochonk_ple_table>       table;
+    std::shared_ptr<nemochonk_ple_batch_cache> batch_cache;
 
     std::vector<nemochonk_ple_site>       sites;
     std::vector<ggml_context_ptr>         ctxs;

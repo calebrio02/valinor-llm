@@ -493,10 +493,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
         res->add_input(nemochonk_ple_make_graph_input(nc, mctx_hyb ? mctx_hyb->get_attn() : nullptr, ple_win));
 
-        ple_cur = ggml_reshape_2d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, ple_win, M, t_seq, s_count,
-                        ple_win->nb[1], ple_win->nb[2], hist * ple_win->nb[1])),
-                M, n_tokens);
+        ggml_tensor * ple_view = ggml_view_3d(ctx0, ple_win, M, t_seq, s_count,
+                ple_win->nb[1], ple_win->nb[2], hist * ple_win->nb[1]);
+        ple_cur = ggml_reshape_2d(ctx0, s_count == 1 ? ple_view : ggml_cont(ctx0, ple_view), M, n_tokens);
         ple_conv_in = ggml_cont(ctx0, ggml_transpose(ctx0, ple_win));
         ggml_build_forward_expand(gf, ple_cur);
         ggml_build_forward_expand(gf, ple_conv_in);

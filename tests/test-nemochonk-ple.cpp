@@ -54,6 +54,15 @@ static std::string get_arg(int argc, char ** argv, const char * flag, const char
     return def;
 }
 
+static bool has_flag(int argc, char ** argv, const char * flag) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], flag) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static float max_abs_diff(const float * a, const float * b, size_t n, size_t * out_idx = nullptr) {
     float mx = 0.0f;
     size_t idx = 0;
@@ -406,16 +415,31 @@ static int run_gather_parity(
 //     float  ple_conv_in[(n_tokens + conv_k - 1) * d_mem]     (GGML [T + K - 1, M])
 //     float  exp_bf16[n_streams * d_model * n_tokens]
 //     float  exp_fp32[n_streams * d_model * n_tokens]
-static int run_reader_parity(const std::string & adapter_path, const std::string & fixture_path) {
+static int run_reader_parity(const std::string & adapter_path, const std::string & fixture_path, bool use_gpu) {
     if (adapter_path.empty() || fixture_path.empty()) {
         fprintf(stderr, "reader-parity requires --adapter and --fixture\n");
         return 2;
     }
 
-    ggml_backend_t backend = ggml_backend_cpu_init();
-    if (!backend) {
-        fprintf(stderr, "FAIL: ggml_backend_cpu_init\n");
-        return 1;
+    ggml_backend_t backend = nullptr;
+    if (use_gpu) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (!dev) {
+            fprintf(stderr, "FAIL: no GPU backend device found\n");
+            return 1;
+        }
+        backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            fprintf(stderr, "FAIL: ggml_backend_dev_init(%s)\n", ggml_backend_dev_name(dev));
+            return 1;
+        }
+        printf("  backend: %s (%s)\n", ggml_backend_name(backend), ggml_backend_dev_description(dev));
+    } else {
+        backend = ggml_backend_cpu_init();
+        if (!backend) {
+            fprintf(stderr, "FAIL: ggml_backend_cpu_init\n");
+            return 1;
+        }
     }
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
 
@@ -512,9 +536,10 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
         size_t i_bf = 0, i_fp = 0;
         const float d_bf = max_abs_diff(got.data(), exp_bf16.data(), n_st, &i_bf);
         const float d_fp = max_abs_diff(got.data(), exp_fp32.data(), n_st, &i_fp);
-        const bool ok_case = (d_bf < 2e-3f && d_fp < 1e-5f);
-        printf("  case[%u] site=%u (avalon il=%d) T=%u:  vs_bf16=%.6g (<2e-3)  vs_fp32=%.6g (<1e-5)  [%s]\n",
-                c, site_idx, sites[site_idx].layer_idx, n_tokens, d_bf, d_fp, ok_case ? "OK" : "FAIL");
+        const float fp32_tol = use_gpu ? 5e-4f : 1e-5f;
+        const bool ok_case = (d_bf < 2e-3f && d_fp < fp32_tol);
+        printf("  case[%u] site=%u (avalon il=%d) T=%u:  vs_bf16=%.6g (<2e-3)  vs_fp32=%.6g (<%.0e)  [%s]\n",
+                c, site_idx, sites[site_idx].layer_idx, n_tokens, d_bf, d_fp, fp32_tol, ok_case ? "OK" : "FAIL");
         if (!ok_case) {
             fprintf(stderr, "    bf16 diff at %zu: got=%.8g exp=%.8g\n", i_bf, got[i_bf], exp_bf16[i_bf]);
             fprintf(stderr, "    fp32 diff at %zu: got=%.8g exp=%.8g\n", i_fp, got[i_fp], exp_fp32[i_fp]);
@@ -865,7 +890,8 @@ int main(int argc, char ** argv) {
     } else if (mode == "reader-parity") {
         rc = run_reader_parity(
                 get_arg(argc, argv, "--adapter"),
-                get_arg(argc, argv, "--fixture"));
+                get_arg(argc, argv, "--fixture"),
+                has_flag(argc, argv, "--gpu"));
     } else if (mode == "prefill-decode-parity") {
         const std::string sc = get_arg(argc, argv, "--scale", "1.0");
         rc = run_prefill_decode_parity(
