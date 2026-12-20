@@ -322,3 +322,14 @@ LLAMA_API bool llama_get_dspine2_gdn_layer(struct llama_context * ctx, int32_t i
 // clear cached CUDA/HIP graphs and ggml_cgraph reuse results so updated env flags take effect immediately.
 // Returns total captured GPU graphs cleared. Safe only when no decode is in flight.
 LLAMA_API int llama_dev_reset_graphs(struct llama_context * ctx);
+
+// Portable NemoChonk Qwen4 PLE adapter (`nemochonk_qwen_ple_v1`).
+// Safe no-op/false return on non-NemoChonk models. Zero overhead when not loaded.
+LLAMA_API bool llama_nemochonk_ple_load(
+        struct llama_model * model,
+        const char *         adapter_gguf_path,
+        const char *         ple_table_path,
+        float                adapter_scale,
+        float                weight_scale_override);
+LLAMA_API bool llama_nemochonk_ple_set_scale(struct llama_model * model, float adapter_scale);
+LLAMA_API bool llama_nemochonk_ple_clone_for_tp(struct llama_model * dst_rank1, const struct llama_model * src_rank0);

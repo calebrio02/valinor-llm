@@ -1521,6 +1521,10 @@ struct llama_model_nemochonk : public llama_model_base {
     // 1D BF16 norm/bias weights upcast to F32 at load time (needed for Magnitude GGUFs where 1D norms are BF16)
     mutable std::vector<ggml_backend_buffer_ptr> f32_norm_bufs;
 
+    // portable Qwen4 PLE adapter (`nemochonk_qwen_ple_v1`), null when not loaded
+    struct ple_state;
+    mutable std::shared_ptr<ple_state> ple;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
         const llama_model & model;

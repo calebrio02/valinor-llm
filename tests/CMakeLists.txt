@@ -427,3 +427,6 @@ endif()
 
 llama_build_and_test(test-valinor-autopilot.cpp)
 llama_build_and_test(test-dev-reconfigure.cpp)
+
+llama_build(test-nemochonk-ple.cpp)
+target_include_directories(test-nemochonk-ple PRIVATE ${PROJECT_SOURCE_DIR}/src)

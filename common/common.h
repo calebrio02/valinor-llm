@@ -632,6 +632,12 @@ struct common_params {
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
 
+    // Portable NemoChonk Qwen4 PLE adapter (`nemochonk_qwen_ple_v1`)
+    std::string ple_adapter_path;      // --ple-adapter
+    std::string ple_table_path;        // --ple-table
+    float       ple_adapter_scale = 1.0f; // --ple-scale
+    float       ple_weight_scale  = 0.0f; // --ple-weight-scale (<= 0: use metadata)
+
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K

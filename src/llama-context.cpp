@@ -732,6 +732,11 @@ llama_context::llama_context(
                                 LLAMA_LOG_ERROR("%s: tensor-parallel MTP: llama_model_share_mtp_io failed on rank 1\n", __func__);
                                 r1_model.reset();
                             }
+                        } else if (!tp_is_mtp && r1_model && model.arch == LLM_ARCH_NEMOCHONK && model.has_ple_adapter()) {
+                            if (!llama_nemochonk_ple_clone_for_tp(r1_model.get(), &model)) {
+                                LLAMA_LOG_ERROR("%s: tensor-parallel NemoChonk PLE: rank 1 clone failed\n", __func__);
+                                r1_model.reset();
+                            }
                         }
                     } catch (const std::exception & ex) {
                         LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 model load threw: %s\n", __func__, ex.what());
@@ -4850,7 +4855,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_NEMOCHONK) {
         // Hybrid GDP + chunked sparse DSA + MoE: ~6k base nodes + ~4 nodes/token for chunked DSA
-        res = std::max<uint32_t>(16384u, 16u * model.n_tensors() + n_tokens * 8);
+        res = std::max<uint32_t>(16384u, 16u * model.n_tensors() + n_tokens * 8) + (model.has_ple_adapter() ? 128u : 0u);
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft

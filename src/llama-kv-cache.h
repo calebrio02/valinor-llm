@@ -264,6 +264,12 @@ public:
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // exact token id stored in sequence seq_id at position pos, or LLAMA_TOKEN_NULL if absent
+    llama_token get_token_at_pos(llama_seq_id seq_id, llama_pos pos) const;
+
+    // monotonic counter bumped whenever cells are cleared/copied/removed/restored (for PLE adapter cache validation)
+    uint64_t get_ext_epoch() const { return ext_epoch; }
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -281,6 +287,9 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    // monotonic generation counter for external side-caches keyed on KV cell tokens (e.g. NemoChonk PLE)
+    uint64_t ext_epoch = 0;
 
     // rows from which the tensors may be lent to the MoE expert cache (0: none): clear and shift stay below
     uint32_t kv_lent_from = 0;
@@ -483,6 +492,10 @@ public:
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    llama_token get_token_at_pos(llama_seq_id seq_id, llama_pos pos) const;
+    uint64_t get_ext_epoch() const;
+    const llama_kv_cache * get_kv_ptr() const { return kv; }
 
 private:
     llama_memory_status status;

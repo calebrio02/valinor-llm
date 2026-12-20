@@ -1,4 +1,6 @@
 #include "models.h"
+#include "nemochonk-ple.h"
+#include "llama-ext.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-tp.h"
 #include "ggml-backend.h"
@@ -473,6 +475,33 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             atoi(getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST")) != 0;
     const auto & nc = static_cast<const llama_model_nemochonk &>(model);
 
+    // Optional portable Qwen4 PLE adapter: single shared input window [d_mem, n_seq_tokens + k - 1, n_seqs]
+    ggml_tensor * ple_cur     = nullptr;
+    ggml_tensor * ple_conv_in = nullptr;
+    const bool use_ple = nc.ple && nc.ple->ready() && ubatch.equal_seqs();
+    if (use_ple) {
+        const auto & pcfg = nc.ple->aligner->cfg;
+        const int64_t M       = pcfg.d_mem;
+        const int64_t hist    = pcfg.conv_kernel_size - 1;
+        const int64_t t_seq   = ubatch.n_seq_tokens;
+        const int64_t s_count = ubatch.n_seqs;
+        GGML_ASSERT(t_seq * s_count == n_tokens);
+
+        ggml_tensor * ple_win = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, M, t_seq + hist, s_count);
+        ggml_set_input(ple_win);
+        ggml_set_name(ple_win, "nemochonk_ple_win");
+        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+        res->add_input(nemochonk_ple_make_graph_input(nc, mctx_hyb ? mctx_hyb->get_attn() : nullptr, ple_win));
+
+        ple_cur = ggml_reshape_2d(ctx0,
+                ggml_cont(ctx0, ggml_view_3d(ctx0, ple_win, M, t_seq, s_count,
+                        ple_win->nb[1], ple_win->nb[2], hist * ple_win->nb[1])),
+                M, n_tokens);
+        ple_conv_in = ggml_cont(ctx0, ggml_transpose(ctx0, ple_win));
+        ggml_build_forward_expand(gf, ple_cur);
+        ggml_build_forward_expand(gf, ple_conv_in);
+    }
+
     auto emit_tap = [&](ggml_tensor * t, int il_tap) {
         const int64_t tail = cparams.embeddings_layer_inp_tail;
         ggml_tensor * src = t;
@@ -556,6 +585,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il), n_tokens);
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+        }
+        if (use_ple) {
+            const int site_idx = nc.ple->site_for_layer(il);
+            if (site_idx >= 0) {
+                streams = nemochonk_ple_build_reader_graph(
+                        ctx0, gf, nc.ple->aligner->cfg, nc.ple->sites[(size_t) site_idx],
+                        streams, ple_cur, ple_conv_in);
+                cb(streams, "ple_reader_out", il);
+            }
         }
         cb(streams, "l_out", il);
     }
@@ -1979,3 +2017,60 @@ void llama_nemochonk_upcast_1d_bf16(llama_model_base & model_) {
     }
     fprintf(stderr, "nemochonk: upcast %zu 1D BF16 norm/bias tensors to F32\n", n_conv);
 }
+
+//
+// Portable Qwen4 PLE adapter public C API (`src/llama-ext.h`)
+//
+
+bool llama_nemochonk_ple_load(
+        struct llama_model * model_,
+        const char *         adapter_gguf_path,
+        const char *         ple_table_path,
+        float                adapter_scale,
+        float                weight_scale_override) {
+    if (!model_ || model_->arch != LLM_ARCH_NEMOCHONK || !adapter_gguf_path || !adapter_gguf_path[0]) {
+        fprintf(stderr, "nemochonk ple: invalid model or adapter path\n");
+        return false;
+    }
+    auto & model = *static_cast<llama_model_nemochonk *>(model_);
+    auto st = std::make_shared<llama_model_nemochonk::ple_state>();
+    std::string err;
+    if (!st->load_from_gguf(model, adapter_gguf_path, ple_table_path ? ple_table_path : "", adapter_scale, weight_scale_override, err)) {
+        fprintf(stderr, "nemochonk ple: load failed: %s\n", err.c_str());
+        return false;
+    }
+    model.ple = std::move(st);
+    return true;
+}
+
+bool llama_nemochonk_ple_set_scale(struct llama_model * model_, float adapter_scale) {
+    if (!model_ || model_->arch != LLM_ARCH_NEMOCHONK) {
+        return false;
+    }
+    auto & model = *static_cast<llama_model_nemochonk *>(model_);
+    if (!model.ple || !model.ple->ready()) {
+        return false;
+    }
+    return model.ple->set_scale(adapter_scale);
+}
+
+bool llama_nemochonk_ple_clone_for_tp(struct llama_model * dst_rank1_, const struct llama_model * src_rank0_) {
+    if (!dst_rank1_ || !src_rank0_ ||
+            dst_rank1_->arch != LLM_ARCH_NEMOCHONK || src_rank0_->arch != LLM_ARCH_NEMOCHONK) {
+        return false;
+    }
+    auto & dst = *static_cast<llama_model_nemochonk *>(dst_rank1_);
+    const auto & src = *static_cast<const llama_model_nemochonk *>(src_rank0_);
+    if (!src.ple || !src.ple->ready()) {
+        return false;
+    }
+    auto st = std::make_shared<llama_model_nemochonk::ple_state>();
+    std::string err;
+    if (!st->clone_weights_from(dst, *src.ple, err)) {
+        fprintf(stderr, "nemochonk ple: TP rank-1 clone failed: %s\n", err.c_str());
+        return false;
+    }
+    dst.ple = std::move(st);
+    return true;
+}
+>>>>>>> 4459a5e8e (nemochonk: add portable Qwen4 PLE n-gram adapter runtime and parity tests)

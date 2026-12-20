@@ -2219,6 +2219,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
     if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
         llama_nemochonk_upcast_1d_bf16(*this);
+        if (tp_rank_p <= 0) {
+            const char * ple_adp = getenv("LLAMA_NEMOCHONK_PLE_ADAPTER");
+            const char * ple_tbl = getenv("LLAMA_NEMOCHONK_PLE_TABLE");
+            if (ple_adp && *ple_adp && ple_tbl && *ple_tbl) {
+                const char * sc_env = getenv("LLAMA_NEMOCHONK_PLE_SCALE");
+                const char * ws_env = getenv("LLAMA_NEMOCHONK_PLE_WEIGHT_SCALE");
+                const float sc = sc_env && *sc_env ? strtof(sc_env, nullptr) : 1.0f;
+                const float ws = ws_env && *ws_env ? strtof(ws_env, nullptr) : 0.0f;
+                if (!llama_nemochonk_ple_load(this, ple_adp, ple_tbl, sc, ws)) {
+                    throw std::runtime_error(format("failed to auto-load NemoChonk PLE adapter '%s'", ple_adp));
+                }
+            }
+        }
     }
 
     // WP 1.3 (GGML_CUDA_EMBED_MAPPED_HOST=1): map host-RAM token_embd into GPU address space
@@ -2751,6 +2764,13 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
 
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
+}
+
+bool llama_model::has_ple_adapter() const {
+    if (arch != LLM_ARCH_NEMOCHONK) {
+        return false;
+    }
+    return static_cast<const llama_model_nemochonk *>(this)->ple != nullptr;
 }
 
 const ggml_tensor * llama_model::get_tensor(const char * name) const {

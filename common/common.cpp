@@ -1386,6 +1386,19 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    if (!params.ple_adapter_path.empty()) {
+        if (!llama_nemochonk_ple_load(
+                model,
+                params.ple_adapter_path.c_str(),
+                params.ple_table_path.c_str(),
+                params.ple_adapter_scale,
+                params.ple_weight_scale)) {
+            COM_ERR("failed to load NemoChonk PLE adapter '%s'\n", params.ple_adapter_path.c_str());
+            pimpl->model.reset();
+            return;
+        }
+    }
+
     if (model_only) {
         return;
     }

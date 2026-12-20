@@ -440,6 +440,7 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::clear(bool data) {
+    ++ext_epoch;
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -473,6 +474,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (other) {
         return true;
     }
+    ++ext_epoch;
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
@@ -578,6 +580,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             }
         }
 
+        ++ext_epoch;
         return;
     }
 
@@ -624,6 +627,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
+    ++ext_epoch;
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
@@ -655,6 +659,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+    ++ext_epoch;
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -705,6 +710,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+    ++ext_epoch;
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -744,6 +750,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+    ++ext_epoch;
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -2056,8 +2063,28 @@ void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
 }
 
 bool llama_kv_cache::has_cell_ext() const {
-    // M-RoPE needs the 2D position, the PLE n-gram hash needs the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    // M-RoPE needs the 2D position, the PLE n-gram hash (and external PLE adapter) needs the token id
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || model.has_ple_adapter();
+}
+
+llama_token llama_kv_cache::get_token_at_pos(llama_seq_id seq_id, llama_pos pos) const {
+    if (other) {
+        return other->get_token_at_pos(seq_id, pos);
+    }
+    if (pos < 0 || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const auto & sp = cells.seq_pos_get(seq_id);
+    auto it = sp.upper_bound({ pos, std::numeric_limits<uint32_t>::max() });
+    if (it == sp.begin()) {
+        return LLAMA_TOKEN_NULL;
+    }
+    --it;
+    if (it->first != pos) {
+        return LLAMA_TOKEN_NULL;
+    }
+    return cells.ext_get(it->second).tok;
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -2432,6 +2459,7 @@ const slot_info_vec_t *   sinfos_in) {
             (*sinfos_out)[s] = sinfo;
         }
     }
+    ++ext_epoch;
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
@@ -3185,4 +3213,12 @@ void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+llama_token llama_kv_cache_context::get_token_at_pos(llama_seq_id seq_id, llama_pos pos) const {
+    return kv ? kv->get_token_at_pos(seq_id, pos) : LLAMA_TOKEN_NULL;
+}
+
+uint64_t llama_kv_cache_context::get_ext_epoch() const {
+    return kv ? kv->get_ext_epoch() : 0;
 }

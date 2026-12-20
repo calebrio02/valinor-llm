@@ -3116,6 +3116,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
+        {"--ple-adapter"}, "FNAME",
+        "path to a NemoChonk Qwen4 PLE adapter GGUF (nemochonk_qwen_ple_v1)",
+        [](common_params & params, const std::string & value) {
+            params.ple_adapter_path = value;
+        }
+    ).set_env("LLAMA_ARG_PLE_ADAPTER").set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
+        {"--ple-table"}, "FNAME",
+        "path to donor Qwen4 PLE table (flat FP8 ple_table.bin or Qwen4 shard GGUF)",
+        [](common_params & params, const std::string & value) {
+            params.ple_table_path = value;
+        }
+    ).set_env("LLAMA_ARG_PLE_TABLE").set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
+        {"--ple-scale"}, "FLOAT",
+        string_format("scale multiplier for NemoChonk PLE adapter writes (default: %.2f)", params.ple_adapter_scale),
+        [](common_params & params, const std::string & value) {
+            params.ple_adapter_scale = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_PLE_SCALE").set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
+        {"--ple-weight-scale"}, "FLOAT",
+        "explicit float32 FP8 weight_scale for flat ple_table.bin (<=0: use adapter metadata)",
+        [](common_params & params, const std::string & value) {
+            params.ple_weight_scale = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_PLE_WEIGHT_SCALE").set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
         [](common_params & params, const std::string & value) {
