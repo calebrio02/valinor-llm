@@ -33,6 +33,7 @@ struct nemochonk_ple_config {
     float    rms_eps             = 1e-6f;
     float    conv_residual_scale = 0.25f;
     uint32_t tekken_special_off  = 1000;
+    bool     mask_special_tokens = false;
 
     uint64_t ple_num_rows        = 160003584;
     int32_t  ple_head_dim        = 128;
@@ -158,6 +159,8 @@ struct nemochonk_ple_batch_cache {
     llama_pos               pos0       = 0;
     std::shared_ptr<std::vector<float>> shared_buf;
     std::shared_ptr<std::vector<float>> spare_buf;
+    std::shared_ptr<std::vector<float>> shared_valid;
+    std::shared_ptr<std::vector<float>> spare_valid;
 };
 
 struct llama_model_nemochonk::ple_state {
@@ -214,13 +217,15 @@ ggml_tensor * nemochonk_ple_build_reader_graph(
         const nemochonk_ple_site &   site,
         ggml_tensor *                streams,      // F32 [num_streams, d_model * n_tokens]
         ggml_tensor *                ple_cur,      // F32 [d_mem, n_tokens]
-        ggml_tensor *                ple_conv_in); // F32 [n_seq_tokens + conv_k - 1, d_mem, n_seqs]
+        ggml_tensor *                ple_conv_in,  // F32 [n_seq_tokens + conv_k - 1, d_mem, n_seqs]
+        ggml_tensor *                ple_valid = nullptr); // Optional F32 [1, n_tokens] (1=regular, 0=special)
 
 // Helper to create the graph input for a NemoChonk trunk forward pass.
 std::unique_ptr<llm_graph_input_i> nemochonk_ple_make_graph_input(
         const llama_model_nemochonk &  model,
         const llama_kv_cache_context * mctx_attn,
-        ggml_tensor *                  ple_win);
+        ggml_tensor *                  ple_win,
+        ggml_tensor *                  ple_valid = nullptr);
 
 // Internal helper: load adapter metadata & Qwen4 vocab without allocating device tensors (for unit tests).
 bool nemochonk_ple_load_aligner_only(

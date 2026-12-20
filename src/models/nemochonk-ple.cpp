@@ -247,6 +247,23 @@ static bool nc_ple_read_kv_u64(gguf_context * ctx, const char * key, uint64_t & 
     return true;
 }
 
+static bool nc_ple_read_kv_bool(gguf_context * ctx, const char * key, bool & out, bool required, std::string & err) {
+    const int64_t idx = gguf_find_key(ctx, key);
+    if (idx < 0) {
+        if (required) {
+            err = std::string("missing GGUF key: ") + key;
+            return false;
+        }
+        return true;
+    }
+    if (gguf_get_kv_type(ctx, idx) != GGUF_TYPE_BOOL) {
+        err = std::string("expected bool for GGUF key: ") + key;
+        return false;
+    }
+    out = gguf_get_val_bool(ctx, idx);
+    return true;
+}
+
 static bool nc_ple_read_kv_f32(gguf_context * ctx, const char * key, float & out, bool required, bool * found, std::string & err) {
     const int64_t idx = gguf_find_key(ctx, key);
     if (idx < 0) {
@@ -349,6 +366,7 @@ static bool nc_ple_parse_config(gguf_context * ctx, nemochonk_ple_config & cfg, 
     if (!nc_ple_read_kv_u32(ctx, "nemochonk_ple.ple_ngram_heads", ngram_heads, true, err)) return false;
     if (!nc_ple_read_kv_u32(ctx, "nemochonk_ple.ple_eos_token_id", eos_id, true, err)) return false;
     if (!nc_ple_read_kv_u32(ctx, "nemochonk_ple.tekken_special_offset", tekken_off, false, err)) return false;
+    if (!nc_ple_read_kv_bool(ctx, "nemochonk_ple.mask_special_tokens", cfg.mask_special_tokens, false, err)) return false;
     if (!nc_ple_read_kv_u64(ctx, "nemochonk_ple.ple_num_rows", cfg.ple_num_rows, true, err)) return false;
 
     if (!nc_ple_read_kv_f32(ctx, "nemochonk_ple.rms_eps", cfg.rms_eps, false, nullptr, err)) return false;
@@ -629,6 +647,10 @@ void nemochonk_ple_table::gather_batch(const int64_t * row_ids_flat, int64_t n_t
 #endif
             const int64_t row_id = row_ids_flat[i];
             float * dst = dst_flat + (size_t) i * dh;
+            if (row_id < 0) {
+                memset(dst, 0, dh * sizeof(float));
+                continue;
+            }
             if (use_cache) {
                 const size_t slot = ((uint64_t) row_id * 2654435761u) & (kCacheSlots - 1);
                 if (cache[slot].row_id == row_id && cache[slot].ptr != nullptr) {
@@ -1385,7 +1407,7 @@ bool llama_model_nemochonk::ple_state::load_from_gguf(
     for (const auto & st : sites) {
         LLAMA_LOG_INFO(" %d", st.layer_idx);
     }
-    LLAMA_LOG_INFO(", scale=%.3f, table=%s)\n", scale, table ? "ready" : "none");
+    LLAMA_LOG_INFO(", scale=%.3f, mask_special=%d, table=%s)\n", scale, cfg.mask_special_tokens ? 1 : 0, table ? "ready" : "none");
     return true;
 }
 
@@ -1511,7 +1533,8 @@ ggml_tensor * nemochonk_ple_build_reader_graph(
         const nemochonk_ple_site &   site,
         ggml_tensor *                streams,
         ggml_tensor *                ple_cur,
-        ggml_tensor *                ple_conv_in) {
+        ggml_tensor *                ple_conv_in,
+        ggml_tensor *                ple_valid) {
     const int64_t D = cfg.d_model;
     const int64_t M = cfg.d_mem;
     const int64_t S = cfg.num_streams;
@@ -1543,6 +1566,10 @@ ggml_tensor * nemochonk_ple_build_reader_graph(
     ggml_tensor * dots     = ggml_sum_rows(ctx0, ggml_mul(ctx0, nk, ggml_reshape_3d(ctx0, nh, D, 1, n_tokens)));
     ggml_tensor * gates    = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_scale(ctx0, dots, 1.0f / sqrtf((float) D)), site.gate_bias));
     ggml_tensor * avg_gate = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, gates, R, n_tokens)), 1.0f / (float) R);
+    if (cfg.mask_special_tokens && ple_valid != nullptr) {
+        // Zero output delta on special/control tokens (tok < threshold) so streams_out == streams_in bit-for-bit.
+        avg_gate = ggml_mul(ctx0, avg_gate, ple_valid);
+    }
     ggml_tensor * delta    = ggml_mul(ctx0, v, avg_gate);
 
     // 4. Per-stream write (matches wres_write fusion pattern: mul_mat(w, u) + mul_mat(mix_eye, streams))
@@ -1565,8 +1592,9 @@ public:
     llm_graph_input_nemochonk_ple(
             const llama_model_nemochonk & model,
             const llama_kv_cache_context * mctx_attn,
-            ggml_tensor * ple_win) :
-        model(model), mctx_attn(mctx_attn), ple_win(ple_win) {}
+            ggml_tensor * ple_win,
+            ggml_tensor * ple_valid) :
+        model(model), mctx_attn(mctx_attn), ple_win(ple_win), ple_valid(ple_valid) {}
 
     ~llm_graph_input_nemochonk_ple() override = default;
 
@@ -1696,9 +1724,14 @@ public:
             }
         }
 
+        const bool use_mask = cfg.mask_special_tokens && ple_valid != nullptr;
         const size_t n_buf_elems = (size_t) (M * win_len * n_seqs);
+        const size_t n_valid_elems = (size_t) (n_seq_tokens * n_seqs);
         if (!use_tp_share) {
             buf.resize(n_buf_elems);
+            if (use_mask) {
+                valid_buf.resize(n_valid_elems);
+            }
         }
 
         auto store_trailing_seq_cache = [&](const float * src_data) {
@@ -1726,7 +1759,10 @@ public:
         bool is_tp_leader = false;
         std::shared_ptr<std::vector<float>> leader_buf;
         std::shared_ptr<const std::vector<float>> follower_buf;
+        std::shared_ptr<std::vector<float>> leader_valid;
+        std::shared_ptr<const std::vector<float>> follower_valid;
         float * active_buf = buf.data();
+        float * active_valid = use_mask ? valid_buf.data() : nullptr;
 
         nemochonk_ple_batch_cache * bc = use_tp_share ? ple.batch_cache.get() : nullptr;
         if (bc) {
@@ -1735,6 +1771,7 @@ public:
             while (bc->in_flight && bc->key == batch_key) {
                 bc->cv.wait(blk);
             }
+            const bool valid_hit_ok = !use_mask || (bc->shared_valid && bc->shared_valid->size() == n_valid_elems);
             if (bc->valid &&
                 bc->key        == batch_key &&
                 bc->kv_epoch   == kv_epoch &&
@@ -1742,8 +1779,12 @@ public:
                 bc->n_seq_toks == n_seq_tokens &&
                 bc->pos0       == pos0_first &&
                 bc->shared_buf &&
-                bc->shared_buf->size() == n_buf_elems) {
+                bc->shared_buf->size() == n_buf_elems &&
+                valid_hit_ok) {
                 follower_buf = bc->shared_buf;
+                if (use_mask) {
+                    follower_valid = bc->shared_valid;
+                }
                 tp_cache_hit = true;
             } else if (!bc->in_flight) {
                 bc->in_flight = true;
@@ -1757,6 +1798,15 @@ public:
                 } else {
                     leader_buf = std::make_shared<std::vector<float>>();
                 }
+                if (use_mask) {
+                    if (bc->spare_valid && bc->spare_valid.use_count() == 1) {
+                        leader_valid = std::move(bc->spare_valid);
+                    } else if (bc->shared_valid && bc->shared_valid.use_count() == 1) {
+                        leader_valid = std::move(bc->shared_valid);
+                    } else {
+                        leader_valid = std::make_shared<std::vector<float>>();
+                    }
+                }
             }
             blk.unlock();
             if (t_start_us) t_tp_wait_us += ggml_time_us() - tw0;
@@ -1765,9 +1815,17 @@ public:
         if (is_tp_leader) {
             leader_buf->resize(n_buf_elems);
             active_buf = leader_buf->data();
+            if (use_mask) {
+                leader_valid->resize(n_valid_elems);
+                active_valid = leader_valid->data();
+            }
         } else if (!tp_cache_hit && use_tp_share) {
             buf.resize(n_buf_elems);
             active_buf = buf.data();
+            if (use_mask) {
+                valid_buf.resize(n_valid_elems);
+                active_valid = valid_buf.data();
+            }
         }
 
         struct tp_flight_guard {
@@ -1811,7 +1869,7 @@ public:
                         continue;
                     }
                     const llama_token kv_tok = mctx_attn->get_token_at_pos(seq_id, p);
-                    if (kv_tok == LLAMA_TOKEN_NULL) {
+                    if (kv_tok == LLAMA_TOKEN_NULL || (use_mask && aligner.is_special_tekken(tekken, kv_tok))) {
                         memset(dst_vec, 0, (size_t) M * sizeof(float));
                         continue;
                     }
@@ -1839,6 +1897,9 @@ public:
                     seg_toks.resize((size_t) n_seq_tokens);
                     for (int64_t t = 0; t < n_seq_tokens; ++t) {
                         seg_toks[(size_t) t] = tok_at_ubatch(base_idx + t);
+                        if (use_mask) {
+                            active_valid[base_idx + t] = aligner.is_special_tekken(tekken, seg_toks[(size_t) t]) ? 0.0f : 1.0f;
+                        }
                     }
                     std::string prefix_bytes;
                     if (pos0 > 0 && !aligner.is_special_tekken(tekken, seg_toks[0])) {
@@ -1852,17 +1913,27 @@ public:
                     if (t_start_us) t_align_us += ggml_time_us() - ta0;
                     const int64_t tg0 = t_start_us ? ggml_time_us() : 0;
                     row_ids_batch.resize((size_t) (n_seq_tokens * n_heads));
+                    auto fill_hash_row = [&](int64_t t) {
+                        int64_t * dst_r = row_ids_batch.data() + (size_t) (t * n_heads);
+                        if (use_mask && active_valid[base_idx + t] == 0.0f) {
+                            for (int32_t h = 0; h < n_heads; ++h) {
+                                dst_r[h] = -1;
+                            }
+                            return;
+                        }
+                        aligner.hash_trigram(trigrams[(size_t) t], dst_r);
+                    };
                     if (n_seq_tokens >= 64 && nc_ple_default_threads() > 1) {
                         nc_ple_pool().run((int) std::min<int64_t>(n_seq_tokens / 32, nc_ple_default_threads()), [&](int tid, int nth) {
                             const int64_t t0 = (n_seq_tokens * tid) / nth;
                             const int64_t t1 = (n_seq_tokens * (tid + 1)) / nth;
                             for (int64_t t = t0; t < t1; ++t) {
-                                aligner.hash_trigram(trigrams[(size_t) t], row_ids_batch.data() + (size_t) (t * n_heads));
+                                fill_hash_row(t);
                             }
                         });
                     } else {
                         for (int64_t t = 0; t < n_seq_tokens; ++t) {
-                            aligner.hash_trigram(trigrams[(size_t) t], row_ids_batch.data() + (size_t) (t * n_heads));
+                            fill_hash_row(t);
                         }
                     }
                     table.gather_batch(row_ids_batch.data(), n_seq_tokens, n_heads, seq_dst + (size_t) (hist * M));
@@ -1877,8 +1948,17 @@ public:
                         const llama_token cur_tok = tok_at_ubatch(base_idx + t);
                         const llama_pos pt = ubatch->pos ? ubatch->pos[base_idx + t] : (pos0 + t);
                         float * dst_vec = seq_dst + (size_t) ((hist + t) * M);
+                        const bool is_spec = aligner.is_special_tekken(tekken, cur_tok);
+                        if (use_mask) {
+                            active_valid[base_idx + t] = is_spec ? 0.0f : 1.0f;
+                            if (is_spec) {
+                                memset(dst_vec, 0, (size_t) M * sizeof(float));
+                                seq_cache.store(pt, cur_tok, kv_epoch, dst_vec, (size_t) M);
+                                continue;
+                            }
+                        }
                         std::array<int64_t, 3> tri = { cfg.ple_eos_token_id, cfg.ple_eos_token_id, cfg.ple_eos_token_id };
-                        if (!aligner.is_special_tekken(tekken, cur_tok)) {
+                        if (!is_spec) {
                             std::string win_bytes;
                             bool hit_b = false;
                             if (pt > 0) {
@@ -1902,6 +1982,12 @@ public:
                     bc->spare_buf = std::move(bc->shared_buf);
                 }
                 bc->shared_buf = leader_buf;
+                if (use_mask) {
+                    if (bc->shared_valid && bc->shared_valid.use_count() == 1 && !bc->spare_valid) {
+                        bc->spare_valid = std::move(bc->shared_valid);
+                    }
+                    bc->shared_valid = leader_valid;
+                }
                 bc->kv_epoch   = kv_epoch;
                 bc->n_seqs     = n_seqs;
                 bc->n_seq_toks = n_seq_tokens;
@@ -1916,6 +2002,10 @@ public:
         const float * upload_ptr = tp_cache_hit ? follower_buf->data() : active_buf;
         const int64_t th0 = t_start_us ? ggml_time_us() : 0;
         ggml_backend_tensor_set(ple_win, upload_ptr, 0, n_buf_elems * sizeof(float));
+        if (use_mask) {
+            const float * upload_valid_ptr = tp_cache_hit ? follower_valid->data() : active_valid;
+            ggml_backend_tensor_set(ple_valid, upload_valid_ptr, 0, n_valid_elems * sizeof(float));
+        }
         if (t_start_us) {
             t_htod_us = ggml_time_us() - th0;
             const int64_t tot_us = ggml_time_us() - t_start_us;
@@ -1932,19 +2022,23 @@ public:
         return ple_win != nullptr &&
                ple_win->ne[0] == cfg.d_mem &&
                ple_win->ne[1] == (int64_t) params.ubatch.n_seq_tokens + (cfg.conv_kernel_size - 1) &&
-               ple_win->ne[2] == (int64_t) params.ubatch.n_seqs;
+               ple_win->ne[2] == (int64_t) params.ubatch.n_seqs &&
+               (!cfg.mask_special_tokens || (ple_valid != nullptr && ple_valid->ne[1] == (int64_t) params.ubatch.n_tokens));
     }
 
 private:
     const llama_model_nemochonk & model;
     const llama_kv_cache_context * mctx_attn;
     ggml_tensor * ple_win;
+    ggml_tensor * ple_valid;
     std::vector<float> buf;
+    std::vector<float> valid_buf;
 };
 
 std::unique_ptr<llm_graph_input_i> nemochonk_ple_make_graph_input(
         const llama_model_nemochonk &  model,
         const llama_kv_cache_context * mctx_attn,
-        ggml_tensor *                  ple_win) {
-    return std::make_unique<llm_graph_input_nemochonk_ple>(model, mctx_attn, ple_win);
+        ggml_tensor *                  ple_win,
+        ggml_tensor *                  ple_valid) {
+    return std::make_unique<llm_graph_input_nemochonk_ple>(model, mctx_attn, ple_win, ple_valid);
 }

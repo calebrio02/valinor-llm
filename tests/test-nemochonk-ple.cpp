@@ -456,11 +456,12 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
 
     bin_reader br(fixture_path);
     uint32_t magic = 0, n_cases = 0;
-    if (!br.ok() || !br.read_val(magic) || magic != 0x4E504C52u || !br.read_val(n_cases)) {
+    if (!br.ok() || !br.read_val(magic) || (magic != 0x4E504C52u && magic != 0x4E504C53u) || !br.read_val(n_cases)) {
         fprintf(stderr, "FAIL: bad reader-parity fixture header\n");
         ggml_backend_free(backend);
         return 1;
     }
+    const bool has_mask = (magic == 0x4E504C53u);
 
     bool pass = true;
     for (uint32_t c = 0; c < n_cases; ++c) {
@@ -482,9 +483,10 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
         const size_t n_st = (size_t) n_streams * d_model * n_tokens;
         const size_t n_pc = (size_t) d_mem * n_tokens;
         const size_t n_cv = (size_t) (n_tokens + conv_k - 1) * d_mem;
-        std::vector<float> streams_h, ple_cur_h, ple_cv_h, exp_bf16, exp_fp32;
+        std::vector<float> streams_h, ple_cur_h, ple_cv_h, ple_valid_h, exp_bf16, exp_fp32;
         if (!br.read_vec(streams_h, n_st) || !br.read_vec(ple_cur_h, n_pc) ||
-            !br.read_vec(ple_cv_h, n_cv) || !br.read_vec(exp_bf16, n_st) || !br.read_vec(exp_fp32, n_st)) {
+            !br.read_vec(ple_cv_h, n_cv) || (has_mask && !br.read_vec(ple_valid_h, n_tokens)) ||
+            !br.read_vec(exp_bf16, n_st) || !br.read_vec(exp_fp32, n_st)) {
             fprintf(stderr, "FAIL: truncated reader case data %u\n", c);
             pass = false;
             break;
@@ -499,11 +501,16 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
         ggml_tensor * t_streams = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_streams, (int64_t) d_model * n_tokens);
         ggml_tensor * t_cur     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_mem, n_tokens);
         ggml_tensor * t_cv      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, (int64_t) n_tokens + conv_k - 1, d_mem, 1);
+        ggml_tensor * t_valid   = nullptr;
         ggml_set_input(t_streams);
         ggml_set_input(t_cur);
         ggml_set_input(t_cv);
+        if (has_mask) {
+            t_valid = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+            ggml_set_input(t_valid);
+        }
 
-        ggml_tensor * out = nemochonk_ple_build_reader_graph(ctx0, gf, cfg, sites[site_idx], t_streams, t_cur, t_cv);
+        ggml_tensor * out = nemochonk_ple_build_reader_graph(ctx0, gf, cfg, sites[site_idx], t_streams, t_cur, t_cv, t_valid);
         ggml_set_output(out);
 
         ggml_gallocr_t ga = ggml_gallocr_new(buft);
@@ -518,6 +525,9 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
         ggml_backend_tensor_set(t_streams, streams_h.data(), 0, n_st * sizeof(float));
         ggml_backend_tensor_set(t_cur,     ple_cur_h.data(), 0, n_pc * sizeof(float));
         ggml_backend_tensor_set(t_cv,      ple_cv_h.data(),  0, n_cv * sizeof(float));
+        if (has_mask) {
+            ggml_backend_tensor_set(t_valid, ple_valid_h.data(), 0, (size_t) n_tokens * sizeof(float));
+        }
 
         const ggml_status st = ggml_backend_graph_compute(backend, gf);
         if (st != GGML_STATUS_SUCCESS) {
@@ -536,10 +546,27 @@ static int run_reader_parity(const std::string & adapter_path, const std::string
         size_t i_bf = 0, i_fp = 0;
         const float d_bf = max_abs_diff(got.data(), exp_bf16.data(), n_st, &i_bf);
         const float d_fp = max_abs_diff(got.data(), exp_fp32.data(), n_st, &i_fp);
+        float d_mask = 0.0f;
+        uint32_t n_masked = 0;
+        if (has_mask) {
+            const size_t stride_tok = (size_t) n_streams * d_model;
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                if (ple_valid_h[t] == 0.0f) {
+                    ++n_masked;
+                    const float dm = max_abs_diff(got.data() + t * stride_tok, streams_h.data() + t * stride_tok, stride_tok);
+                    if (dm > d_mask) d_mask = dm;
+                }
+            }
+        }
         const float fp32_tol = use_gpu ? 5e-4f : 1e-5f;
-        const bool ok_case = (d_bf < 2e-3f && d_fp < fp32_tol);
-        printf("  case[%u] site=%u (avalon il=%d) T=%u:  vs_bf16=%.6g (<2e-3)  vs_fp32=%.6g (<%.0e)  [%s]\n",
-                c, site_idx, sites[site_idx].layer_idx, n_tokens, d_bf, d_fp, fp32_tol, ok_case ? "OK" : "FAIL");
+        const bool ok_mask = !has_mask || (d_mask == 0.0f);
+        const bool ok_case = (d_bf < 2e-3f && d_fp < fp32_tol && ok_mask);
+        printf("  case[%u] site=%u (avalon il=%d) T=%u%s:  vs_bf16=%.6g (<2e-3)  vs_fp32=%.6g (<%.0e)",
+                c, site_idx, sites[site_idx].layer_idx, n_tokens, has_mask ? " [masked]" : "", d_bf, d_fp, fp32_tol);
+        if (has_mask) {
+            printf("  mask_id(%u)=%.6g (==0)", n_masked, d_mask);
+        }
+        printf("  [%s]\n", ok_case ? "OK" : "FAIL");
         if (!ok_case) {
             fprintf(stderr, "    bf16 diff at %zu: got=%.8g exp=%.8g\n", i_bf, got[i_bf], exp_bf16[i_bf]);
             fprintf(stderr, "    fp32 diff at %zu: got=%.8g exp=%.8g\n", i_fp, got[i_fp], exp_fp32[i_fp]);

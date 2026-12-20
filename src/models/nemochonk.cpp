@@ -478,6 +478,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     // Optional portable Qwen4 PLE adapter: single shared input window [d_mem, n_seq_tokens + k - 1, n_seqs]
     ggml_tensor * ple_cur     = nullptr;
     ggml_tensor * ple_conv_in = nullptr;
+    ggml_tensor * ple_valid   = nullptr;
     const bool use_ple = nc.ple && nc.ple->ready() && ubatch.equal_seqs();
     if (use_ple) {
         const auto & pcfg = nc.ple->aligner->cfg;
@@ -490,8 +491,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         ggml_tensor * ple_win = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, M, t_seq + hist, s_count);
         ggml_set_input(ple_win);
         ggml_set_name(ple_win, "nemochonk_ple_win");
+        if (pcfg.mask_special_tokens) {
+            ple_valid = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+            ggml_set_input(ple_valid);
+            ggml_set_name(ple_valid, "nemochonk_ple_valid");
+        }
         const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-        res->add_input(nemochonk_ple_make_graph_input(nc, mctx_hyb ? mctx_hyb->get_attn() : nullptr, ple_win));
+        res->add_input(nemochonk_ple_make_graph_input(nc, mctx_hyb ? mctx_hyb->get_attn() : nullptr, ple_win, ple_valid));
 
         ggml_tensor * ple_view = ggml_view_3d(ctx0, ple_win, M, t_seq, s_count,
                 ple_win->nb[1], ple_win->nb[2], hist * ple_win->nb[1]);
@@ -590,7 +596,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             if (site_idx >= 0) {
                 streams = nemochonk_ple_build_reader_graph(
                         ctx0, gf, nc.ple->aligner->cfg, nc.ple->sites[(size_t) site_idx],
-                        streams, ple_cur, ple_conv_in);
+                        streams, ple_cur, ple_conv_in, ple_valid);
                 cb(streams, "ple_reader_out", il);
             }
         }

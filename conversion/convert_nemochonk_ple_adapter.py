@@ -267,7 +267,10 @@ def convert_checkpoint(
     writer.add_uint32("nemochonk_ple.conv_kernel_size", conv_k)
     writer.add_float32("nemochonk_ple.rms_eps", float(rms_eps))
     writer.add_float32("nemochonk_ple.conv_residual_scale", float(conv_residual_scale))
-    writer.add_uint32("nemochonk_ple.tekken_special_offset", int(tekken_special_offset))
+    mask_special_tokens = bool(cfg.get("mask_special_tokens", False))
+    special_thresh = int(cfg.get("special_token_id_threshold", tekken_special_offset))
+    writer.add_uint32("nemochonk_ple.tekken_special_offset", special_thresh)
+    writer.add_bool("nemochonk_ple.mask_special_tokens", mask_special_tokens)
 
     # Hash metadata (explicit uint64 arrays to preserve full 64-bit multipliers!)
     writer.add_uint64("nemochonk_ple.ple_num_rows", num_rows)
@@ -341,6 +344,7 @@ def convert_checkpoint(
         f"[convert] Wrote {out_path} ({size_mib:.2f} MiB) | fmt={fmt} legacy_defaults={is_legacy} | "
         f"nemo_layers={nemo_layers} -> avalon_layers={avalon_layers} | "
         f"params={total_params:,} | qwen_vocab={len(tokens):,} merges={len(merges):,} | "
+        f"mask_special={mask_special_tokens} thresh={special_thresh} | "
         f"weight_scale={weight_scale}"
     )
 
