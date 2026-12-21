@@ -2059,6 +2059,17 @@ bool llama_nemochonk_ple_set_scale(struct llama_model * model_, float adapter_sc
     return model.ple->set_scale(adapter_scale);
 }
 
+bool llama_nemochonk_ple_apply_dev_env(struct llama_model * model_) {
+    if (!model_ || model_->arch != LLM_ARCH_NEMOCHONK) {
+        return false;
+    }
+    auto & model = *static_cast<llama_model_nemochonk *>(model_);
+    if (!model.ple || !model.ple->ready()) {
+        return false;
+    }
+    return model.ple->apply_dev_env_scales();
+}
+
 bool llama_nemochonk_ple_clone_for_tp(struct llama_model * dst_rank1_, const struct llama_model * src_rank0_) {
     if (!dst_rank1_ || !src_rank0_ ||
             dst_rank1_->arch != LLM_ARCH_NEMOCHONK || src_rank0_->arch != LLM_ARCH_NEMOCHONK) {
@@ -2078,4 +2089,3 @@ bool llama_nemochonk_ple_clone_for_tp(struct llama_model * dst_rank1_, const str
     dst.ple = std::move(st);
     return true;
 }
->>>>>>> 4459a5e8e (nemochonk: add portable Qwen4 PLE n-gram adapter runtime and parity tests)

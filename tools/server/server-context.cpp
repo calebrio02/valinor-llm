@@ -3567,6 +3567,8 @@ private:
                             "GGML_CUDA_MOE_PREGATE_PF_T",
                             "STRATA_DF2_GEMM",
                             "STRATA_DF2_GEMM4",
+                            "LLAMA_NEMOCHONK_PLE_SCALE",
+                            "LLAMA_NEMOCHONK_PLE_SITE_SCALES",
                         };
                         std::set<std::string> keys = dev_reconfigure_env_keys;
                         for (const char * k : k_known_env) {
@@ -6926,8 +6928,10 @@ void server_routes::init_routes() {
                     task.dev_reconfigure.env[k] = v.get<bool>() ? "1" : "0";
                 } else if (v.is_number_integer()) {
                     task.dev_reconfigure.env[k] = std::to_string(v.get<int64_t>());
+                } else if (v.is_number_float()) {
+                    task.dev_reconfigure.env[k] = v.dump();
                 } else {
-                    res->error(format_error_response("Env value for '" + k + "' must be string, integer, bool, or null", ERROR_TYPE_INVALID_REQUEST));
+                    res->error(format_error_response("Env value for '" + k + "' must be string, number, bool, or null", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
             }

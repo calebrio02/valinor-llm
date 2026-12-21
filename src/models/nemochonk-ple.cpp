@@ -1339,8 +1339,9 @@ bool llama_model_nemochonk::ple_state::load_from_gguf(
         float scale,
         float weight_scale_override,
         std::string & err) {
-    adapter_path  = adapter_gguf_path;
-    adapter_scale = scale;
+    adapter_path       = adapter_gguf_path;
+    adapter_scale      = scale;
+    init_adapter_scale = scale;
 
     ggml_context * meta_ctx = nullptr;
     gguf_init_params params = { /* no_alloc = */ true, /* ctx = */ &meta_ctx };
@@ -1412,18 +1413,70 @@ bool llama_model_nemochonk::ple_state::load_from_gguf(
 }
 
 bool llama_model_nemochonk::ple_state::set_scale(float scale) {
-    adapter_scale = scale;
-    for (auto & site : sites) {
+    return set_site_scales(scale, {});
+}
+
+bool llama_model_nemochonk::ple_state::set_site_scales(float global_scale, const std::vector<float> & per_site) {
+    adapter_scale = global_scale;
+    for (size_t s = 0; s < sites.size(); ++s) {
+        auto & site = sites[s];
         if (!site.write_scale || site.base_write_scale.empty()) {
             return false;
         }
+        const float site_mult = (s < per_site.size()) ? per_site[s] : 1.0f;
+        const float eff_scale = global_scale * site_mult;
         std::vector<float> ws(site.base_write_scale.size());
         for (size_t i = 0; i < ws.size(); ++i) {
-            ws[i] = site.base_write_scale[i] * scale;
+            ws[i] = site.base_write_scale[i] * eff_scale;
         }
         ggml_backend_tensor_set(site.write_scale, ws.data(), 0, ws.size() * sizeof(float));
     }
     return true;
+}
+
+bool llama_model_nemochonk::ple_state::apply_dev_env_scales() {
+    if (!ready()) {
+        return false;
+    }
+    float gscale = init_adapter_scale;
+    const char * env_s = std::getenv("LLAMA_NEMOCHONK_PLE_SCALE");
+    if (env_s && env_s[0] != '\0') {
+        char * endp = nullptr;
+        const float parsed = std::strtof(env_s, &endp);
+        if (endp != env_s && std::isfinite(parsed)) {
+            gscale = parsed;
+        }
+    }
+    std::vector<float> per_site;
+    const char * env_sites = std::getenv("LLAMA_NEMOCHONK_PLE_SITE_SCALES");
+    if (env_sites && env_sites[0] != '\0') {
+        const char * p = env_sites;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == ',' || *p == ';') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            char * endp = nullptr;
+            const float v = std::strtof(p, &endp);
+            if (endp == p) {
+                break;
+            }
+            if (std::isfinite(v)) {
+                per_site.push_back(v);
+            }
+            p = endp;
+        }
+    }
+    const bool ok = set_site_scales(gscale, per_site);
+    LLAMA_LOG_INFO("[ple-dev] applied scales: global=%.4f sites=[", gscale);
+    for (size_t s = 0; s < sites.size(); ++s) {
+        const float m = (s < per_site.size()) ? per_site[s] : 1.0f;
+        LLAMA_LOG_INFO("%sL%d:%.4f", s ? "," : "", sites[s].layer_idx, gscale * m);
+    }
+    LLAMA_LOG_INFO("] (ok=%d)\n", ok ? 1 : 0);
+    return ok;
 }
 
 bool llama_model_nemochonk::ple_state::clone_weights_from(
@@ -1434,8 +1487,9 @@ bool llama_model_nemochonk::ple_state::clone_weights_from(
         err = "source ple_state is not initialized";
         return false;
     }
-    adapter_path  = src.adapter_path;
-    adapter_scale = src.adapter_scale;
+    adapter_path       = src.adapter_path;
+    adapter_scale      = src.adapter_scale;
+    init_adapter_scale = src.init_adapter_scale;
     aligner       = src.aligner;     // shared read-only config + Qwen4 vocab
     table         = src.table;       // shared read-only host RAM/mmap table (0 extra host RAM!)
     batch_cache   = src.batch_cache; // shared TP ubatch alignment+gather cache

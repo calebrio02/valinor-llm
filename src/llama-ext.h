@@ -332,4 +332,5 @@ LLAMA_API bool llama_nemochonk_ple_load(
         float                adapter_scale,
         float                weight_scale_override);
 LLAMA_API bool llama_nemochonk_ple_set_scale(struct llama_model * model, float adapter_scale);
+LLAMA_API bool llama_nemochonk_ple_apply_dev_env(struct llama_model * model);
 LLAMA_API bool llama_nemochonk_ple_clone_for_tp(struct llama_model * dst_rank1, const struct llama_model * src_rank0);

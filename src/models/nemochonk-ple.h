@@ -165,7 +165,8 @@ struct nemochonk_ple_batch_cache {
 
 struct llama_model_nemochonk::ple_state {
     std::string adapter_path;
-    float       adapter_scale = 1.0f;
+    float       adapter_scale      = 1.0f;
+    float       init_adapter_scale = 1.0f;
 
     std::shared_ptr<nemochonk_ple_aligner>     aligner;
     std::shared_ptr<nemochonk_ple_table>       table;
@@ -202,6 +203,8 @@ struct llama_model_nemochonk::ple_state {
             std::string & err);
 
     bool set_scale(float scale);
+    bool set_site_scales(float global_scale, const std::vector<float> & per_site);
+    bool apply_dev_env_scales();
 
     bool clone_weights_from(
             llama_model_nemochonk & dst_model,

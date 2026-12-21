@@ -7748,6 +7748,9 @@ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
 
 int llama_context::dev_reset_graphs() {
     synchronize();
+    if (model.arch == LLM_ARCH_NEMOCHONK && model.has_ple_adapter()) {
+        llama_nemochonk_ple_apply_dev_env(const_cast<llama_model *>(&model));
+    }
     int cleared = 0;
     for (auto & b : backends) {
         if (ggml_backend_is_cuda(b.get())) {
