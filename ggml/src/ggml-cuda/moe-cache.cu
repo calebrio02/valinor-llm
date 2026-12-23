@@ -4294,6 +4294,21 @@ static moe_expert_arena * moe_arena_of(const moe_cache_device & d, const moe_cac
     return a && a->active() ? a : nullptr;
 }
 
+// Borrow the prefill zone on `a` independently of whether another arena shape on this device
+// already holds a loan, while keeping the device-level refcount on `sh.zone_lenders` balanced.
+static void moe_arena_lend_locked(moe_cache_device & device,
+                                  moe_cache_device::moe_arena_shared & sh,
+                                  moe_expert_arena & a) {
+    if (!a.zone_active) {
+        a.lend();
+        sh.gen++;   // a restoration still under way gives up
+    }
+    if (!device.arena_zone_lent) {
+        sh.zone_lenders++;
+        device.arena_zone_lent = true;
+    }
+}
+
 // a job's host side: the expert's tensors in the weights (one range for a packed layer)
 static void moe_cache_job_sources(const moe_cache_layer & layer, const moe_cache_pool & pool, int32_t expert,
                                   moe_cache_job & job) {
@@ -8323,14 +8338,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
             }
             // read into the zone the prefill borrows (lent at its first read, given back when generation starts):
             // copied from there, never admitted; the zone full, the expert is copied from the mapping
-            if (!device->arena_zone_lent) {
-                if (!ar->zone_active) {
-                    ar->lend();
-                    sh->gen++;   // a restoration still under way gives up
-                }
-                sh->zone_lenders++;
-                device->arena_zone_lent = true;
-            }
+            moe_arena_lend_locked(*device, *sh, *ar);
             const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
             if (t >= 0) {
                 loads.push_back({t, (int32_t) e, jb});
@@ -16686,14 +16694,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     A.lend = [dp](moe_expert_arena & a) {
                         auto sh = dp->arena_shared;
                         if (!sh) return;
-                        if (!dp->arena_zone_lent) {
-                            if (!a.zone_active) {
-                                a.lend();
-                                sh->gen++;   // a restoration still under way gives up
-                            }
-                            sh->zone_lenders++;
-                            dp->arena_zone_lent = true;
-                        }
+                        moe_arena_lend_locked(*dp, *sh, a);
                         sh->zone_ring = true;
                     };
                     // the reader threads, the lock not held; the pool is the device's as long as the plan is current
@@ -16786,14 +16787,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     if (!jb.whole || !moe_arena_wanted(*device, ar, jb, *pp)) {
                         continue;   // registered in place: the mapping's address is that memory
                     }
-                    if (!device->arena_zone_lent) {
-                        if (!ar->zone_active) {
-                            ar->lend();
-                            sh_ring->gen++;   // a restoration still under way gives up
-                        }
-                        sh_ring->zone_lenders++;
-                        device->arena_zone_lent = true;
-                    }
+                    moe_arena_lend_locked(*device, *sh_ring, *ar);
                     sh_ring->zone_ring = true;
                     const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
                     if (t >= 0) {
@@ -19264,14 +19258,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                         A.lend = [dp](moe_expert_arena & a) {
                             auto sh = dp->arena_shared;
                             if (!sh) return;
-                            if (!dp->arena_zone_lent) {
-                                if (!a.zone_active) {
-                                    a.lend();
-                                    sh->gen++;
-                                }
-                                sh->zone_lenders++;
-                                dp->arena_zone_lent = true;
-                            }
+                            moe_arena_lend_locked(*dp, *sh, a);
                             sh->zone_ring = true;
                         };
                         A.load = [dp](const ahead_t::layer & L, const std::vector<ahead_t::read> & batch, std::vector<char> & ok) {
@@ -19447,14 +19434,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                             continue;
                         }
                         unprefetched_misses++;
-                        if (!s.device->arena_zone_lent) {
-                            if (!ar->zone_active) {
-                                ar->lend();
-                                sh->gen++;
-                            }
-                            sh->zone_lenders++;
-                            s.device->arena_zone_lent = true;
-                        }
+                        moe_arena_lend_locked(*s.device, *sh, *ar);
                         if (s.owns_ring) {
                             sh->zone_ring = true;
                         }
