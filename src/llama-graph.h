@@ -173,7 +173,7 @@ const char * llm_graph_dflash_feat_direct(const llama_dflash_feat_src * src, int
 // similar to llm_graph_input_embd but with an additional hidden state input
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
-    llm_graph_input_embd_h(int64_t n_embd) : n_embd(n_embd) {}
+    llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_h = 0) : n_embd(n_embd), n_embd_h(n_embd_h > 0 ? n_embd_h : n_embd) {}
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -189,6 +189,7 @@ public:
     int8_t use_embd = -1;                    // -1 unset, 0 built for tokens, 1 built for raw embd (!ubatch.token)
 
     const int64_t n_embd = 0;
+    const int64_t n_embd_h = 0;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {

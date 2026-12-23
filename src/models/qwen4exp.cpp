@@ -946,12 +946,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     int sections[4];
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
-    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_out());
+    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
 
-    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
     ggml_set_input(inp->embd);
 
     inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
@@ -982,15 +982,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     // a shared head without its own embeddings or LM head is built alone only for --fit to measure it, before the target
     // exists (llama_model_share_mtp_io): what the target's tensors would produce stands in, as inputs of the same shape
     ggml_tensor * tok_embd;
-    if (model.tok_embd && (mtp_pf & 1) && n_tokens > 8 && llama_embd_raw_rows(model.tok_embd)) {
-        ggml_tensor * rows = ggml_get_rows_raw(ctx0, model.tok_embd, inp->tokens);
-        ggml_build_forward_expand(gf, rows);
-        tok_embd = ggml_cast(ctx0, rows, GGML_TYPE_F32);
-    } else if (model.tok_embd) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+    if (ubatch.token) {
+        if (model.tok_embd && (mtp_pf & 1) && n_tokens > 8 && llama_embd_raw_rows(model.tok_embd)) {
+            ggml_tensor * rows = ggml_get_rows_raw(ctx0, model.tok_embd, inp->tokens);
+            ggml_build_forward_expand(gf, rows);
+            tok_embd = ggml_cast(ctx0, rows, GGML_TYPE_F32);
+        } else if (model.tok_embd) {
+            tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        } else {
+            tok_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(tok_embd);
+        }
     } else {
-        tok_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(tok_embd);
+        tok_embd = hparams.n_embd_inp() == n_embd
+            ? inp->embd
+            : ggml_view_2d(ctx0, inp->embd, n_embd, n_tokens, inp->embd->nb[1], 0);
     }
     cb(tok_embd, "mtp_tok_embd", il);
     // first in the graph: the lookup runs on the CPU (token embeddings in RAM), before the GPU part, which then makes a

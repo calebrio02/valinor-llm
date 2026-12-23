@@ -265,14 +265,14 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
             }
         }
     } else if (ubatch->embd_state) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_h*ggml_element_size(h));
     } else if (ubatch->token && ubatch->embd) {
         // legacy callers pass the hidden state in ubatch->embd alongside token ids
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
     }
 }
 
